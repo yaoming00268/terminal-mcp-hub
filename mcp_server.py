@@ -30,7 +30,9 @@ from executor import (
     run_powershell_admin,
     write_text_file,
 )
+from mcp_registry import ExternalMcpClient, discover_external_mcps
 from policy import evaluate_command, evaluate_write_file, resolve_and_check_path
+from skill_registry import discover_external_skills, read_skill_content
 
 SERVER_NAME = "terminal-mcp-hub"
 SERVER_VERSION = "1.0.0"
@@ -341,6 +343,47 @@ MCP_TOOLS: List[Dict[str, Any]] = [
             "required": ["target_mode", "reason"],
         },
     },
+    {
+        "name": "list_external_mcps",
+        "description": "List external MCP servers discovered from Antigravity/Gemini CLI/Claude/Cursor and custom user paths (secrets redacted).",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "list_external_mcp_tools",
+        "description": "Query tools/list from an enabled external MCP server.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"server": {"type": "string", "description": "External MCP server name."}},
+            "required": ["server"],
+        },
+    },
+    {
+        "name": "call_external_mcp_tool",
+        "description": "Invoke a tool on an enabled external MCP server (subject to review/auto/turbo permission mode).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "server": {"type": "string", "description": "External MCP server name."},
+                "tool": {"type": "string", "description": "Tool name exposed by that external server."},
+                "arguments": {"type": "object", "description": "Tool arguments object.", "default": {}},
+            },
+            "required": ["server", "tool"],
+        },
+    },
+    {
+        "name": "list_external_skills",
+        "description": "List external Agent skills (SKILL.md) discovered from Antigravity/Gemini/Claude/custom folders.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "read_external_skill",
+        "description": "Read the full SKILL.md content and helper file list for an enabled external skill.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"name": {"type": "string", "description": "Skill name."}},
+            "required": ["name"],
+        },
+    },
 ]
 
 
@@ -476,6 +519,74 @@ class McpServerRuntime:
 
     def _handle_tool_call(self, tool_name: str, args: Dict[str, Any], client_label: str) -> Dict[str, Any]:
         ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+        if tool_name == "list_external_mcps":
+            servers = discover_external_mcps(self.cfg.external_mcp_paths, self.cfg.external_mcp_auto_discover)
+            enabled_set = set(self.cfg.enabled_external_mcps)
+            payload = {"servers": [s.to_public_dict(s.name in enabled_set) for s in servers]}
+            self._record_audit(AuditEvent(ts, client_label, tool_name, "", "(mcps)", "ALLOW", f"Listed {len(servers)} external MCPs", 0, 0))
+            return {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, indent=2)}], "isError": False}
+
+        if tool_name == "list_external_mcp_tools":
+            srv_name = str(args.get("server", "")).strip()
+            servers = discover_external_mcps(self.cfg.external_mcp_paths, self.cfg.external_mcp_auto_discover)
+            target_srv = next((s for s in servers if s.name == srv_name), None)
+            if not target_srv:
+                return {"content": [{"type": "text", "text": json.dumps({"error": f"External MCP not found: {srv_name}"}, ensure_ascii=False)}], "isError": True}
+            if srv_name not in self.cfg.enabled_external_mcps:
+                return {"content": [{"type": "text", "text": json.dumps({"blocked": True, "reason": f"External MCP '{srv_name}' is not enabled in GUI ('外部 MCP 与 Skill' tab)."}, ensure_ascii=False)}], "isError": True}
+            try:
+                tools = ExternalMcpClient.list_tools(target_srv)
+                self._record_audit(AuditEvent(ts, client_label, tool_name, "", srv_name, "ALLOW", f"Listed {len(tools)} tools", 0, 0))
+                return {"content": [{"type": "text", "text": json.dumps({"server": srv_name, "tools": tools}, ensure_ascii=False, indent=2)}], "isError": False}
+            except Exception as exc:
+                self._record_audit(AuditEvent(ts, client_label, tool_name, "", srv_name, "DENY", str(exc)))
+                return {"content": [{"type": "text", "text": json.dumps({"error": str(exc)}, ensure_ascii=False)}], "isError": True}
+
+        if tool_name == "call_external_mcp_tool":
+            srv_name = str(args.get("server", "")).strip()
+            ext_tool = str(args.get("tool", "")).strip()
+            ext_args = args.get("arguments") or {}
+            servers = discover_external_mcps(self.cfg.external_mcp_paths, self.cfg.external_mcp_auto_discover)
+            target_srv = next((s for s in servers if s.name == srv_name), None)
+            if not target_srv:
+                return {"content": [{"type": "text", "text": json.dumps({"error": f"External MCP not found: {srv_name}"}, ensure_ascii=False)}], "isError": True}
+            if srv_name not in self.cfg.enabled_external_mcps:
+                return {"content": [{"type": "text", "text": json.dumps({"blocked": True, "reason": f"External MCP '{srv_name}' is not enabled in GUI ('外部 MCP 与 Skill' tab)."}, ensure_ascii=False)}], "isError": True}
+            audit_decision = "ALLOW"
+            if self.cfg.permission_level == "review":
+                preview = f"{srv_name}.{ext_tool}({json.dumps(ext_args, ensure_ascii=False)[:400]})"
+                ans = self._ask_user(client_label, "call_external_mcp_tool", preview, "", f"Review mode: approve calling external MCP '{srv_name}' tool '{ext_tool}'?", "")
+                if ans not in ("allow_once", "allow_and_whitelist"):
+                    self._record_audit(AuditEvent(ts, client_label, tool_name, "", preview, "ASK_DENY", "User denied external MCP call"))
+                    return {"content": [{"type": "text", "text": json.dumps({"blocked": True, "reason": "User denied external MCP call."}, ensure_ascii=False)}], "isError": True}
+                audit_decision = "ASK_ALLOW"
+            try:
+                ext_res = ExternalMcpClient.call_tool(target_srv, ext_tool, ext_args)
+                self._record_audit(AuditEvent(ts, client_label, tool_name, "", f"{srv_name}.{ext_tool}", audit_decision, "External MCP call completed", 0, 0))
+                return {"content": [{"type": "text", "text": json.dumps({"server": srv_name, "tool": ext_tool, "result": ext_res}, ensure_ascii=False, indent=2)}], "isError": bool(ext_res.get("isError"))}
+            except Exception as exc:
+                self._record_audit(AuditEvent(ts, client_label, tool_name, "", f"{srv_name}.{ext_tool}", "DENY", str(exc)))
+                return {"content": [{"type": "text", "text": json.dumps({"error": str(exc)}, ensure_ascii=False)}], "isError": True}
+
+        if tool_name == "list_external_skills":
+            skills = discover_external_skills(self.cfg.external_skill_dirs, self.cfg.external_skill_auto_discover)
+            disabled = set(self.cfg.disabled_external_skills)
+            payload = {"skills": [sk.to_public_dict(sk.name not in disabled) for sk in skills]}
+            self._record_audit(AuditEvent(ts, client_label, tool_name, "", "(skills)", "ALLOW", f"Listed {len(skills)} external skills", 0, 0))
+            return {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, indent=2)}], "isError": False}
+
+        if tool_name == "read_external_skill":
+            sk_name = str(args.get("name", "")).strip()
+            skills = discover_external_skills(self.cfg.external_skill_dirs, self.cfg.external_skill_auto_discover)
+            target_sk = next((sk for sk in skills if sk.name.lower() == sk_name.lower()), None)
+            if not target_sk:
+                return {"content": [{"type": "text", "text": json.dumps({"error": f"External skill not found: {sk_name}"}, ensure_ascii=False)}], "isError": True}
+            if target_sk.name in self.cfg.disabled_external_skills:
+                return {"content": [{"type": "text", "text": json.dumps({"blocked": True, "reason": f"External skill '{target_sk.name}' is disabled in GUI."}, ensure_ascii=False)}], "isError": True}
+            payload = read_skill_content(target_sk, max_chars=self.cfg.max_output_chars)
+            self._record_audit(AuditEvent(ts, client_label, tool_name, str(target_sk.skill_dir), target_sk.name, "ALLOW", "Read external SKILL.md", 0, 0))
+            return {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, indent=2)}], "isError": False}
 
         if tool_name == "get_policy_status":
             payload = {

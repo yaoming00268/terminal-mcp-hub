@@ -27,8 +27,10 @@ py-modules = [
   "file_queue",
   "gui",
   "main",
+  "mcp_registry",
   "mcp_server",
   "policy",
+  "skill_registry",
   "stdio_bridge",
   "tunnel",
 ]

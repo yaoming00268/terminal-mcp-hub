@@ -178,6 +178,14 @@ class AppConfig:
     file_queue_dir: str = ""
     file_queue_poll_ms: int = 300
 
+    # External MCP & Skill Hub
+    external_mcp_auto_discover: bool = True
+    external_mcp_paths: List[str] = field(default_factory=list)
+    enabled_external_mcps: List[str] = field(default_factory=list)
+    external_skill_auto_discover: bool = True
+    external_skill_dirs: List[str] = field(default_factory=list)
+    disabled_external_skills: List[str] = field(default_factory=list)
+
     def effective_queue_dir(self) -> Path:
         raw = (self.file_queue_dir or "").strip()
         if raw:

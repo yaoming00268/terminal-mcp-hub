@@ -32,7 +32,11 @@ command allowlist, hard denylist, interactive approval popup, and `audit.log`.
   }
 }
 ```
-Supported tools: `run_command`, `list_directory`, `read_file`, `write_file`, `get_environment`, `get_policy_status`, `request_permission_change`.
+Supported tools:
+- Terminal & files: `run_command` (supports `run_as_admin`), `list_directory`, `read_file`, `write_file`, `get_environment`, `get_policy_status`
+- Permission control: `request_permission_change` (`review` / `auto` / `turbo`)
+- External MCP hub: `list_external_mcps`, `list_external_mcp_tools`, `call_external_mcp_tool`
+- External Skill hub: `list_external_skills`, `read_external_skill`
 (Arguments may be placed inside `"arguments"` or directly at the top level of the JSON object.)
 
 ```json

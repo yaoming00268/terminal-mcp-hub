@@ -50,8 +50,10 @@ from config import (
     AppConfig,
 )
 from file_queue import FileQueueWatcher
+from mcp_registry import ExternalMcpClient, discover_external_mcps
 from mcp_server import ApprovalRequest, AuditEvent, McpServerRuntime, PermissionChangeRequest
 from policy import evaluate_command
+from skill_registry import discover_external_skills, read_skill_content
 from tunnel import BACKEND_LABELS, TUNNEL_LOG_PATH, TunnelManager, find_cloudflared, find_ssh
 
 DARK_QSS = """
@@ -455,6 +457,7 @@ class MainWindow(QMainWindow):
         self.tabs = QTabWidget()
         self.tabs.addTab(self._build_overview_tab(), "总览与接入")
         self.tabs.addTab(self._build_file_queue_tab(), "本地文件队列")
+        self.tabs.addTab(self._build_external_hub_tab(), "外部 MCP 与 Skill")
         self.tabs.addTab(self._build_dirs_tab(), "目录白名单")
         self.tabs.addTab(self._build_rules_tab(), "命令白名单与拦截")
         self.tabs.addTab(self._build_audit_tab(), "实时审计日志")
@@ -711,6 +714,199 @@ class MainWindow(QMainWindow):
         req_path = root / "requests" / f"{req_id}.json"
         req_path.write_text(json.dumps({"id": req_id, "tool": "get_environment", "arguments": {}}, ensure_ascii=False), encoding="utf-8")
         self.statusBar().showMessage(f"已投递测试请求 {req_id}，请查看审计日志或 responses/ 目录", 3500)
+
+    def _build_external_hub_tab(self) -> QWidget:
+        w = QWidget()
+        layout = QVBoxLayout(w)
+        splitter = QSplitter(Qt.Vertical)
+
+        # Top: External MCP servers
+        g_mcp = QGroupBox("外部 MCP 服务器（自动发现 Antigravity / Gemini CLI / Claude / Cursor 或自定义 JSON/文件夹）")
+        vm = QVBoxLayout(g_mcp)
+        top_row = QHBoxLayout()
+        self.chk_mcp_auto = QCheckBox("自动扫描常见 Agent MCP 配置")
+        self.chk_mcp_auto.setChecked(self.cfg.external_mcp_auto_discover)
+        self.chk_mcp_auto.toggled.connect(self._on_ext_auto_toggled)
+        btn_add_mcp_file = QPushButton("添加 MCP JSON...")
+        btn_add_mcp_file.clicked.connect(self._add_ext_mcp_file)
+        btn_add_mcp_dir = QPushButton("添加 MCP 文件夹...")
+        btn_add_mcp_dir.clicked.connect(self._add_ext_mcp_dir)
+        btn_scan_mcp = QPushButton("重新扫描")
+        btn_scan_mcp.setObjectName("primary")
+        btn_scan_mcp.clicked.connect(self._refresh_external_hub)
+        btn_probe_mcp = QPushButton("探测选中 MCP 工具")
+        btn_probe_mcp.clicked.connect(self._probe_selected_mcp)
+        top_row.addWidget(self.chk_mcp_auto)
+        top_row.addStretch()
+        top_row.addWidget(btn_add_mcp_file)
+        top_row.addWidget(btn_add_mcp_dir)
+        top_row.addWidget(btn_scan_mcp)
+        top_row.addWidget(btn_probe_mcp)
+        vm.addLayout(top_row)
+
+        self.tbl_ext_mcps = QTableWidget(0, 5)
+        self.tbl_ext_mcps.setHorizontalHeaderLabels(["启用", "名称", "来源", "传输", "命令/URL（密钥已隐藏）"])
+        self.tbl_ext_mcps.horizontalHeader().setSectionResizeMode(4, QHeaderView.Stretch)
+        self.tbl_ext_mcps.setSelectionBehavior(QTableWidget.SelectRows)
+        self.tbl_ext_mcps.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.tbl_ext_mcps.itemChanged.connect(self._on_ext_mcp_item_changed)
+        vm.addWidget(self.tbl_ext_mcps, 1)
+        splitter.addWidget(g_mcp)
+
+        # Bottom: External Skills
+        g_sk = QGroupBox("外部 Agent Skill 文件夹（自动发现 SKILL.md，供 Gemini 桌面端按需读取）")
+        vs = QVBoxLayout(g_sk)
+        sk_row = QHBoxLayout()
+        self.chk_sk_auto = QCheckBox("自动扫描常见 Agent Skill 目录")
+        self.chk_sk_auto.setChecked(self.cfg.external_skill_auto_discover)
+        self.chk_sk_auto.toggled.connect(self._on_ext_auto_toggled)
+        btn_add_sk_dir = QPushButton("添加 Skill 文件夹...")
+        btn_add_sk_dir.clicked.connect(self._add_ext_skill_dir)
+        btn_scan_sk = QPushButton("重新扫描")
+        btn_scan_sk.setObjectName("primary")
+        btn_scan_sk.clicked.connect(self._refresh_external_hub)
+        btn_view_sk = QPushButton("查看选中 SKILL.md")
+        btn_view_sk.clicked.connect(self._view_selected_skill)
+        sk_row.addWidget(self.chk_sk_auto)
+        sk_row.addStretch()
+        sk_row.addWidget(btn_add_sk_dir)
+        sk_row.addWidget(btn_scan_sk)
+        sk_row.addWidget(btn_view_sk)
+        vs.addLayout(sk_row)
+
+        self.tbl_ext_skills = QTableWidget(0, 4)
+        self.tbl_ext_skills.setHorizontalHeaderLabels(["启用", "Skill 名称", "来源", "说明"])
+        self.tbl_ext_skills.horizontalHeader().setSectionResizeMode(3, QHeaderView.Stretch)
+        self.tbl_ext_skills.setSelectionBehavior(QTableWidget.SelectRows)
+        self.tbl_ext_skills.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.tbl_ext_skills.itemChanged.connect(self._on_ext_skill_item_changed)
+        vs.addWidget(self.tbl_ext_skills, 1)
+        splitter.addWidget(g_sk)
+        layout.addWidget(splitter, 1)
+        return w
+
+    def _on_ext_auto_toggled(self) -> None:
+        if hasattr(self, "chk_mcp_auto"):
+            self.cfg.external_mcp_auto_discover = self.chk_mcp_auto.isChecked()
+        if hasattr(self, "chk_sk_auto"):
+            self.cfg.external_skill_auto_discover = self.chk_sk_auto.isChecked()
+        self.cfg.save()
+        self._refresh_external_hub()
+
+    def _add_ext_mcp_file(self) -> None:
+        p, _ = QFileDialog.getOpenFileName(self, "选择 MCP 配置文件", "", "JSON (*.json);;All Files (*)")
+        if p and p not in self.cfg.external_mcp_paths:
+            self.cfg.external_mcp_paths.append(p)
+            self.cfg.save()
+            self._refresh_external_hub()
+
+    def _add_ext_mcp_dir(self) -> None:
+        d = QFileDialog.getExistingDirectory(self, "选择包含 MCP JSON 的文件夹", self.cfg.default_cwd)
+        if d and d not in self.cfg.external_mcp_paths:
+            self.cfg.external_mcp_paths.append(d)
+            self.cfg.save()
+            self._refresh_external_hub()
+
+    def _add_ext_skill_dir(self) -> None:
+        d = QFileDialog.getExistingDirectory(self, "选择包含 SKILL.md 的文件夹", self.cfg.default_cwd)
+        if d and d not in self.cfg.external_skill_dirs:
+            self.cfg.external_skill_dirs.append(d)
+            self.cfg.save()
+            self._refresh_external_hub()
+
+    def _refresh_external_hub(self) -> None:
+        if not hasattr(self, "tbl_ext_mcps"):
+            return
+        self._ext_mcps_cache = discover_external_mcps(self.cfg.external_mcp_paths, self.cfg.external_mcp_auto_discover)
+        enabled_set = set(self.cfg.enabled_external_mcps)
+        self.tbl_ext_mcps.blockSignals(True)
+        self.tbl_ext_mcps.setRowCount(0)
+        for srv in self._ext_mcps_cache:
+            row = self.tbl_ext_mcps.rowCount()
+            self.tbl_ext_mcps.insertRow(row)
+            chk = QTableWidgetItem()
+            chk.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+            chk.setCheckState(Qt.Checked if srv.name in enabled_set else Qt.Unchecked)
+            chk.setData(Qt.UserRole, srv.name)
+            detail = srv.url if srv.transport == "http" else srv.command
+            self.tbl_ext_mcps.setItem(row, 0, chk)
+            self.tbl_ext_mcps.setItem(row, 1, QTableWidgetItem(srv.name))
+            self.tbl_ext_mcps.setItem(row, 2, QTableWidgetItem(srv.source))
+            self.tbl_ext_mcps.setItem(row, 3, QTableWidgetItem(srv.transport))
+            self.tbl_ext_mcps.setItem(row, 4, QTableWidgetItem(detail))
+        self.tbl_ext_mcps.blockSignals(False)
+
+        self._ext_skills_cache = discover_external_skills(self.cfg.external_skill_dirs, self.cfg.external_skill_auto_discover)
+        disabled_set = set(self.cfg.disabled_external_skills)
+        self.tbl_ext_skills.blockSignals(True)
+        self.tbl_ext_skills.setRowCount(0)
+        for sk in self._ext_skills_cache:
+            row = self.tbl_ext_skills.rowCount()
+            self.tbl_ext_skills.insertRow(row)
+            chk = QTableWidgetItem()
+            chk.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+            chk.setCheckState(Qt.Unchecked if sk.name in disabled_set else Qt.Checked)
+            chk.setData(Qt.UserRole, sk.name)
+            self.tbl_ext_skills.setItem(row, 0, chk)
+            self.tbl_ext_skills.setItem(row, 1, QTableWidgetItem(sk.name))
+            self.tbl_ext_skills.setItem(row, 2, QTableWidgetItem(sk.source))
+            self.tbl_ext_skills.setItem(row, 3, QTableWidgetItem(sk.description[:160]))
+        self.tbl_ext_skills.blockSignals(False)
+
+    def _on_ext_mcp_item_changed(self, item: QTableWidgetItem) -> None:
+        if item.column() != 0:
+            return
+        name = item.data(Qt.UserRole)
+        if not name:
+            return
+        if item.checkState() == Qt.Checked:
+            if name not in self.cfg.enabled_external_mcps:
+                self.cfg.enabled_external_mcps.append(name)
+        else:
+            self.cfg.enabled_external_mcps = [x for x in self.cfg.enabled_external_mcps if x != name]
+        self.cfg.save()
+
+    def _on_ext_skill_item_changed(self, item: QTableWidgetItem) -> None:
+        if item.column() != 0:
+            return
+        name = item.data(Qt.UserRole)
+        if not name:
+            return
+        if item.checkState() == Qt.Checked:
+            self.cfg.disabled_external_skills = [x for x in self.cfg.disabled_external_skills if x != name]
+        else:
+            if name not in self.cfg.disabled_external_skills:
+                self.cfg.disabled_external_skills.append(name)
+        self.cfg.save()
+
+    def _probe_selected_mcp(self) -> None:
+        row = self.tbl_ext_mcps.currentRow()
+        if row < 0 or row >= len(getattr(self, "_ext_mcps_cache", [])):
+            return
+        srv = self._ext_mcps_cache[row]
+        try:
+            tools = ExternalMcpClient.list_tools(srv, timeout=20.0)
+            names = "\n".join(f"- {t.get('name', '?')}: {str(t.get('description', ''))[:90]}" for t in tools[:40]) or "(空)"
+            QMessageBox.information(self, f"{srv.name} 工具列表 ({len(tools)})", names)
+        except Exception as exc:
+            QMessageBox.warning(self, f"探测失败: {srv.name}", str(exc))
+
+    def _view_selected_skill(self) -> None:
+        row = self.tbl_ext_skills.currentRow()
+        if row < 0 or row >= len(getattr(self, "_ext_skills_cache", [])):
+            return
+        sk = self._ext_skills_cache[row]
+        info = read_skill_content(sk, max_chars=24000)
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"SKILL.md — {sk.name}")
+        dlg.resize(760, 540)
+        v = QVBoxLayout(dlg)
+        txt = QPlainTextEdit()
+        txt.setReadOnly(True)
+        txt.setFont(QFont("Consolas", 10))
+        txt.setPlainText(str(info["content"]))
+        v.addWidget(txt)
+        dlg.exec()
 
     def _build_dirs_tab(self) -> QWidget:
         w = QWidget()
@@ -1072,6 +1268,7 @@ class MainWindow(QMainWindow):
         self.txt_stdio_json.setPlainText(json.dumps(stdio_cfg, ensure_ascii=False, indent=2))
         if hasattr(self, "txt_fq_prompt"):
             self._refresh_fq_prompt()
+        self._refresh_external_hub()
 
     def _update_level_pill(self) -> None:
         lv = self.cfg.permission_level

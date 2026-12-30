@@ -61,6 +61,26 @@ python cli.py policy-test "git push origin main"                  # 模拟策略
 | `get_environment` | 查看宿主机路径、权限模式与可用工具 |
 | `get_policy_status` | 查看当前权限模式与目录范围（不泄露密钥） |
 | `request_permission_change` | 向用户申请切换 `review` / `auto` / `turbo` 模式 |
+| `list_external_mcps` | 列出已发现的外部 MCP 服务器（自动脱敏 `env`） |
+| `list_external_mcp_tools` | 获取已启用外部 MCP 的工具列表 |
+| `call_external_mcp_tool` | 调用已启用外部 MCP 的指定工具 |
+| `list_external_skills` | 列出已发现的外部 Skill（`SKILL.md`） |
+| `read_external_skill` | 读取外部 Skill 完整指令与辅助文件列表 |
+
+## 外部 MCP 与 Skill 中心 (v2.1)
+
+- **MCP 自动发现**：自动扫描 Antigravity（`~/.gemini/config/mcp_config.json`）、Gemini CLI（`~/.gemini/settings.json`）、Claude Desktop、Cursor 以及用户自定义 JSON 文件/目录中已安装的 MCP 服务器，`env` 中的敏感密钥始终自动脱敏。
+- **MCP 代理工具与安全控制**：提供 `list_external_mcps`、`list_external_mcp_tools(server)` 和 `call_external_mcp_tool(server, tool, arguments)`；按服务器单独启用（opt-in），受 `review` / `auto` / `turbo` 模式及 GUI 审批弹窗管控。
+- **Skill 自动发现**：自动加载 `~/.gemini/config/skills/`、`~/.gemini/skills/`、`~/.claude/skills/`、`~/.agents/skills/` 及自定义目录中的 `SKILL.md` 技能。
+- **Skill 工具**：提供 `list_external_skills` 和 `read_external_skill(name)`。
+
+```bash
+# 管理外部 MCP 服务器
+python cli.py mcps list|enable|disable|tools|call
+
+# 查看与读取外部 Skill
+python cli.py skills list|read
+```
 
 <details>
 <summary>可选：远程 Streamable HTTP + OAuth 2.1 模式</summary>

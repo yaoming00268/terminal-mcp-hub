@@ -37,6 +37,11 @@ Locate the queue directory at `<workspace>/.terminal_hub` (or the directory conf
 - `get_environment()`
 - `get_policy_status()`
 - `request_permission_change(target_mode, reason)` — Ask the user to switch between `review`, `auto`, and `turbo`. Never assume approval; inspect `approved` in the response.
+- `list_external_mcps()` — List discovered external MCP servers from Antigravity/Gemini CLI/Claude/Cursor/custom paths (`env` secrets redacted).
+- `list_external_mcp_tools(server)` — Query `tools/list` on an enabled external MCP server.
+- `call_external_mcp_tool(server, tool, arguments)` — Call a tool on an enabled external MCP server (governed by permission mode & GUI approval).
+- `list_external_skills()` — List discovered `SKILL.md` skills from `~/.gemini/config/skills/`, `~/.gemini/skills/`, `~/.claude/skills/`, `~/.agents/skills/`, and custom folders.
+- `read_external_skill(name)` — Read the full `SKILL.md` content and helper file list.
 
 ## Permission Modes
 

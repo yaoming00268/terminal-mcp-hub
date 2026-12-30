@@ -103,6 +103,47 @@ CLI_TOOLS = [
             "required": ["target_mode", "reason"],
         },
     },
+    {
+        "name": "list_external_mcps",
+        "description": "List external MCP servers discovered from Antigravity/Gemini CLI/Claude/Cursor/custom paths (secrets redacted).",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "list_external_mcp_tools",
+        "description": "Query tools/list from an enabled external MCP server.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"server": {"type": "string"}},
+            "required": ["server"],
+        },
+    },
+    {
+        "name": "call_external_mcp_tool",
+        "description": "Call a tool on an enabled external MCP server.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "server": {"type": "string"},
+                "tool": {"type": "string"},
+                "arguments": {"type": "object", "default": {}},
+            },
+            "required": ["server", "tool"],
+        },
+    },
+    {
+        "name": "list_external_skills",
+        "description": "List external Agent skills (SKILL.md) discovered from Antigravity/Gemini/Claude/custom folders.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "read_external_skill",
+        "description": "Read the full SKILL.md content and helper file list for an enabled external skill.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"name": {"type": "string"}},
+            "required": ["name"],
+        },
+    },
 ]
 
 
@@ -140,6 +181,62 @@ def _headless_tool_call(name: str, args: Dict[str, Any], cfg: AppConfig) -> Dict
         )
     if name == "get_environment":
         return _json_result(get_environment(cfg))
+    if name == "list_external_mcps":
+        from mcp_registry import discover_external_mcps
+
+        servers = discover_external_mcps(cfg.external_mcp_paths, cfg.external_mcp_auto_discover)
+        enabled = set(cfg.enabled_external_mcps)
+        return _json_result({"servers": [s.to_public_dict(s.name in enabled) for s in servers]})
+    if name == "list_external_mcp_tools":
+        from mcp_registry import ExternalMcpClient, discover_external_mcps
+
+        srv_name = str(args.get("server", "")).strip()
+        servers = discover_external_mcps(cfg.external_mcp_paths, cfg.external_mcp_auto_discover)
+        target_srv = next((s for s in servers if s.name == srv_name), None)
+        if not target_srv:
+            return _json_result({"error": f"External MCP not found: {srv_name}"}, is_error=True)
+        if srv_name not in cfg.enabled_external_mcps:
+            return _json_result({"blocked": True, "reason": f"External MCP '{srv_name}' is disabled. Enable via `terminal-mcp-cli mcps enable {srv_name}` or GUI."}, is_error=True)
+        try:
+            return _json_result({"server": srv_name, "tools": ExternalMcpClient.list_tools(target_srv)})
+        except Exception as exc:
+            return _json_result({"error": str(exc)}, is_error=True)
+    if name == "call_external_mcp_tool":
+        from mcp_registry import ExternalMcpClient, discover_external_mcps
+
+        srv_name = str(args.get("server", "")).strip()
+        ext_tool = str(args.get("tool", "")).strip()
+        ext_args = args.get("arguments") or {}
+        servers = discover_external_mcps(cfg.external_mcp_paths, cfg.external_mcp_auto_discover)
+        target_srv = next((s for s in servers if s.name == srv_name), None)
+        if not target_srv:
+            return _json_result({"error": f"External MCP not found: {srv_name}"}, is_error=True)
+        if srv_name not in cfg.enabled_external_mcps:
+            return _json_result({"blocked": True, "reason": f"External MCP '{srv_name}' is disabled. Enable via `terminal-mcp-cli mcps enable {srv_name}` or GUI."}, is_error=True)
+        if cfg.permission_level == "review":
+            return _json_result({"blocked": True, "reason": "Review mode in headless CLI blocks external MCP calls. Switch mode to auto/turbo or use the desktop GUI."}, is_error=True)
+        try:
+            res = ExternalMcpClient.call_tool(target_srv, ext_tool, ext_args)
+            return _json_result({"server": srv_name, "tool": ext_tool, "result": res}, is_error=bool(res.get("isError")))
+        except Exception as exc:
+            return _json_result({"error": str(exc)}, is_error=True)
+    if name == "list_external_skills":
+        from skill_registry import discover_external_skills
+
+        skills = discover_external_skills(cfg.external_skill_dirs, cfg.external_skill_auto_discover)
+        disabled = set(cfg.disabled_external_skills)
+        return _json_result({"skills": [sk.to_public_dict(sk.name not in disabled) for sk in skills]})
+    if name == "read_external_skill":
+        from skill_registry import discover_external_skills, read_skill_content
+
+        sk_name = str(args.get("name", "")).strip()
+        skills = discover_external_skills(cfg.external_skill_dirs, cfg.external_skill_auto_discover)
+        target_sk = next((sk for sk in skills if sk.name.lower() == sk_name.lower()), None)
+        if not target_sk:
+            return _json_result({"error": f"External skill not found: {sk_name}"}, is_error=True)
+        if target_sk.name in cfg.disabled_external_skills:
+            return _json_result({"blocked": True, "reason": f"External skill '{target_sk.name}' is disabled."}, is_error=True)
+        return _json_result(read_skill_content(target_sk, max_chars=cfg.max_output_chars))
     if name == "request_permission_change":
         target = str(args.get("target_mode", "")).strip().lower()
         return _json_result(
@@ -368,6 +465,64 @@ def _cmd_policy_test(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_mcps(args: argparse.Namespace) -> int:
+    from mcp_registry import ExternalMcpClient, discover_external_mcps
+
+    cfg_path = Path(args.config) if getattr(args, "config", None) else CONFIG_PATH
+    cfg = _load_cfg(args)
+    action = args.mcp_action
+    if action == "list":
+        servers = discover_external_mcps(cfg.external_mcp_paths, cfg.external_mcp_auto_discover)
+        enabled = set(cfg.enabled_external_mcps)
+        print(json.dumps([s.to_public_dict(s.name in enabled) for s in servers], ensure_ascii=False, indent=2))
+        return 0
+    if action == "enable":
+        if args.server not in cfg.enabled_external_mcps:
+            cfg.enabled_external_mcps.append(args.server)
+            cfg.save(cfg_path)
+        print(f"Enabled external MCP: {args.server}")
+        return 0
+    if action == "disable":
+        cfg.enabled_external_mcps = [x for x in cfg.enabled_external_mcps if x != args.server]
+        cfg.save(cfg_path)
+        print(f"Disabled external MCP: {args.server}")
+        return 0
+    if action == "tools":
+        servers = discover_external_mcps(cfg.external_mcp_paths, cfg.external_mcp_auto_discover)
+        srv = next((s for s in servers if s.name == args.server), None)
+        if not srv:
+            print(f"External MCP not found: {args.server}", file=sys.stderr)
+            return 1
+        tools = ExternalMcpClient.list_tools(srv)
+        print(json.dumps(tools, ensure_ascii=False, indent=2))
+        return 0
+    if action == "call":
+        parsed_args = json.loads(args.args_json) if args.args_json else {}
+        res = _headless_tool_call("call_external_mcp_tool", {"server": args.server, "tool": args.tool, "arguments": parsed_args}, cfg)
+        print(res["content"][0]["text"])
+        return 1 if res.get("isError") else 0
+    return 1
+
+
+def _cmd_skills(args: argparse.Namespace) -> int:
+    from skill_registry import discover_external_skills, read_skill_content
+
+    cfg = _load_cfg(args)
+    skills = discover_external_skills(cfg.external_skill_dirs, cfg.external_skill_auto_discover)
+    disabled = set(cfg.disabled_external_skills)
+    if args.skill_action == "list":
+        print(json.dumps([s.to_public_dict(s.name not in disabled) for s in skills], ensure_ascii=False, indent=2))
+        return 0
+    if args.skill_action == "read":
+        target = next((s for s in skills if s.name.lower() == args.name.lower()), None)
+        if not target:
+            print(f"Skill not found: {args.name}", file=sys.stderr)
+            return 1
+        print(json.dumps(read_skill_content(target, max_chars=cfg.max_output_chars), ensure_ascii=False, indent=2))
+        return 0
+    return 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--config", default="", help="Path to custom config.json")
@@ -407,6 +562,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_test = sub.add_parser("policy-test", parents=[common], help="Test a command against active policy")
     p_test.add_argument("command")
     p_test.set_defaults(func=_cmd_policy_test)
+
+    p_mcps = sub.add_parser("mcps", parents=[common], help="Discover/enable/call external MCP servers")
+    mcp_sub = p_mcps.add_subparsers(dest="mcp_action", required=True)
+    mcp_sub.add_parser("list", parents=[common])
+    p_m_en = mcp_sub.add_parser("enable", parents=[common])
+    p_m_en.add_argument("server")
+    p_m_dis = mcp_sub.add_parser("disable", parents=[common])
+    p_m_dis.add_argument("server")
+    p_m_tools = mcp_sub.add_parser("tools", parents=[common])
+    p_m_tools.add_argument("server")
+    p_m_call = mcp_sub.add_parser("call", parents=[common])
+    p_m_call.add_argument("server")
+    p_m_call.add_argument("tool")
+    p_m_call.add_argument("--args", dest="args_json", default="{}")
+    p_mcps.set_defaults(func=_cmd_mcps)
+
+    p_skills = sub.add_parser("skills", parents=[common], help="Discover and read external Agent skills")
+    sk_sub = p_skills.add_subparsers(dest="skill_action", required=True)
+    sk_sub.add_parser("list", parents=[common])
+    p_s_read = sk_sub.add_parser("read", parents=[common])
+    p_s_read.add_argument("name")
+    p_skills.set_defaults(func=_cmd_skills)
 
     return parser
 

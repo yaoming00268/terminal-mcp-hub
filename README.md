@@ -61,6 +61,26 @@ Copy `skills/terminal-mcp-hub/` into your agent's skills directory, or paste its
 | `get_environment` | Inspect host paths, mode, and available CLI tools |
 | `get_policy_status` | Return active permission mode and allowed roots (no secrets) |
 | `request_permission_change` | Request switching between `review`, `auto`, and `turbo` |
+| `list_external_mcps` | List discovered external MCP servers (`env` secrets redacted) |
+| `list_external_mcp_tools` | Query `tools/list` on an enabled external MCP server |
+| `call_external_mcp_tool` | Invoke a tool on an enabled external MCP server |
+| `list_external_skills` | List discovered external Agent skills (`SKILL.md`) |
+| `read_external_skill` | Read full `SKILL.md` content and helper file list |
+
+## External MCP & Skill Hub (v2.1)
+
+- **MCP Auto-Discovery**: Automatically detects installed MCP servers from Antigravity (`~/.gemini/config/mcp_config.json`), Gemini CLI (`~/.gemini/settings.json`), Claude Desktop, Cursor, and custom JSON files/folders. Secrets in `env` are always redacted.
+- **MCP Proxy Tools & Safety**: Exposes `list_external_mcps`, `list_external_mcp_tools(server)`, and `call_external_mcp_tool(server, tool, arguments)`. Execution is opt-in per server and governed by `review` / `auto` / `turbo` modes with GUI approval popups.
+- **Skill Auto-Discovery**: Scans `SKILL.md` files from `~/.gemini/config/skills/`, `~/.gemini/skills/`, `~/.claude/skills/`, `~/.agents/skills/`, and custom folders.
+- **Skill Tools**: Exposes `list_external_skills` and `read_external_skill(name)`.
+
+```bash
+# Manage external MCP servers
+python cli.py mcps list|enable|disable|tools|call
+
+# Browse and read external skills
+python cli.py skills list|read
+```
 
 <details>
 <summary>Optional: Remote Streamable HTTP + OAuth 2.1 Mode</summary>
