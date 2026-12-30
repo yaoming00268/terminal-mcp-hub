@@ -1,0 +1,5 @@
+# Optional dependencies for Streamable HTTP + OAuth 2.1 mode (`cli.py serve`)
+# Note: `cli.py stdio` and `cli.py watch` work with Python stdlib only!
+fastapi>=0.110
+uvicorn>=0.29
+cryptography>=42

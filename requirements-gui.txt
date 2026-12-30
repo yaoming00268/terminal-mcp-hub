@@ -1,0 +1,3 @@
+# Desktop GUI dependencies (includes HTTP + OAuth 2.1 server)
+-r requirements.txt
+PySide6>=6.6
