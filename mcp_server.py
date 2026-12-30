@@ -27,6 +27,7 @@ from executor import (
     list_directory,
     read_text_file,
     run_powershell,
+    run_powershell_admin,
     write_text_file,
 )
 from policy import evaluate_command, evaluate_write_file, resolve_and_check_path
@@ -259,6 +260,11 @@ MCP_TOOLS: List[Dict[str, Any]] = [
                 "command": {"type": "string", "description": "PowerShell command to execute."},
                 "cwd": {"type": "string", "description": "Working directory inside allowed roots."},
                 "timeout_seconds": {"type": "integer", "description": "Optional timeout (1..600)."},
+                "run_as_admin": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Request elevated Administrator (UAC) PowerShell execution. Always requires explicit user approval in GUI.",
+                },
             },
             "required": ["command"],
         },
@@ -592,6 +598,7 @@ class McpServerRuntime:
             command = str(args.get("command", ""))
             req_cwd = args.get("cwd") or self.cfg.default_cwd
             timeout_opt = args.get("timeout_seconds")
+            run_as_admin = bool(args.get("run_as_admin", False))
             decision = evaluate_command(command, req_cwd, self.cfg)
             audit_decision = decision.action
 
@@ -607,7 +614,23 @@ class McpServerRuntime:
                     "isError": True,
                 }
 
-            if decision.action == "ASK":
+            # Always require explicit user approval for Administrator elevation
+            if run_as_admin:
+                admin_reason = "请求以管理员权限 (UAC) 运行 PowerShell 命令，请确认命令安全。"
+                ans = self._ask_user(client_label, "run_command (ADMIN)", command, str(req_cwd), admin_reason, "")
+                if ans not in ("allow_once", "allow_and_whitelist"):
+                    self._record_audit(AuditEvent(ts, client_label, tool_name, str(req_cwd), f"[ADMIN] {command}", "ASK_DENY", "User denied admin elevation or timed out"))
+                    return {
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": json.dumps({"blocked": True, "reason": "用户拒绝管理员提权执行或审批超时。"}, ensure_ascii=False, indent=2),
+                            }
+                        ],
+                        "isError": True,
+                    }
+                audit_decision = "ASK_ALLOW"
+            elif decision.action == "ASK":
                 ans = self._ask_user(client_label, tool_name, command, str(req_cwd), decision.reason, decision.suggested_prefix)
                 if ans not in ("allow_once", "allow_and_whitelist"):
                     self._record_audit(AuditEvent(ts, client_label, tool_name, str(req_cwd), command, "ASK_DENY", "用户拒绝或审批超时"))
@@ -623,16 +646,19 @@ class McpServerRuntime:
                 audit_decision = "ASK_ALLOW"
 
             cwd_path = resolve_and_check_path(req_cwd, self.cfg, must_exist=True, expect_dir=True)
-            res = run_powershell(command, cwd_path, self.cfg, timeout_seconds=timeout_opt)
+            if run_as_admin:
+                res = run_powershell_admin(command, cwd_path, self.cfg, timeout_seconds=timeout_opt)
+            else:
+                res = run_powershell(command, cwd_path, self.cfg, timeout_seconds=timeout_opt)
             self._record_audit(
                 AuditEvent(
                     ts,
                     client_label,
                     tool_name,
                     str(cwd_path),
-                    command,
+                    f"[ADMIN] {command}" if run_as_admin else command,
                     audit_decision,
-                    decision.reason,
+                    "UAC elevated" if run_as_admin else decision.reason,
                     exit_code=res["exit_code"],
                     elapsed_ms=res["elapsed_ms"],
                     stdout=res["stdout"],

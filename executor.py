@@ -76,6 +76,106 @@ def run_powershell(command: str, cwd: Path, cfg: AppConfig, timeout_seconds: Opt
     }
 
 
+def run_powershell_admin(
+    command: str,
+    cwd: Path,
+    cfg: AppConfig,
+    timeout_seconds: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Run a PowerShell command elevated via Windows UAC (requires prior GUI approval)."""
+    import tempfile
+
+    timeout_limit = max(5, min(int(timeout_seconds or cfg.command_timeout_seconds), 600))
+    if os.name != "nt":
+        return {
+            "cwd": str(cwd),
+            "exit_code": -1,
+            "timed_out": False,
+            "elapsed_ms": 0,
+            "elevated": False,
+            "stdout": "",
+            "stderr": "Administrator UAC elevation is only supported on Windows.",
+        }
+
+    shell_exe = shutil.which("pwsh") or shutil.which("powershell") or "powershell.exe"
+    t0 = time.monotonic()
+    with tempfile.TemporaryDirectory(prefix="tmh_admin_") as tmpdir:
+        tmp = Path(tmpdir)
+        script_file = tmp / "run.ps1"
+        out_file = tmp / "stdout.txt"
+        err_file = tmp / "stderr.txt"
+        code_file = tmp / "exitcode.txt"
+
+        script_body = (
+            "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n"
+            "$OutputEncoding = [Console]::OutputEncoding\n"
+            f"Set-Location -LiteralPath '{str(cwd).replace(chr(39), chr(39)*2)}'\n"
+            "$__err = $null\n"
+            "try {\n"
+            f"  & {{ {command} }} 1> '{out_file}' 2> '{err_file}'\n"
+            "  $__code = if ($null -eq $LASTEXITCODE) { 0 } else { [int]$LASTEXITCODE }\n"
+            "} catch {\n"
+            f"  $_ | Out-String | Set-Content -LiteralPath '{err_file}' -Encoding UTF8\n"
+            "  $__code = 1\n"
+            "}\n"
+            f"[System.IO.File]::WriteAllText('{code_file}', [string]$__code)\n"
+        )
+        script_file.write_text(script_body, encoding="utf-8-sig")
+
+        launcher = (
+            f"$p = Start-Process -FilePath '{shell_exe}' "
+            f"-ArgumentList '-NoLogo','-NoProfile','-ExecutionPolicy','Bypass','-File','{script_file}' "
+            "-Verb RunAs -PassThru -WindowStyle Hidden; "
+            f"if (-not $p.WaitForExit({timeout_limit * 1000})) {{ $p.Kill(); exit 124 }}; "
+            "exit 0"
+        )
+        timed_out = False
+        try:
+            proc = subprocess.run(
+                [shell_exe, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", launcher],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout_limit + 30,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            if proc.returncode != 0:
+                timed_out = proc.returncode == 124
+                return {
+                    "cwd": str(cwd),
+                    "exit_code": proc.returncode,
+                    "timed_out": timed_out,
+                    "elapsed_ms": int((time.monotonic() - t0) * 1000),
+                    "elevated": False,
+                    "stdout": "",
+                    "stderr": proc.stderr or "UAC prompt was cancelled or timed out.",
+                }
+        except Exception as exc:
+            return {
+                "cwd": str(cwd),
+                "exit_code": -1,
+                "timed_out": False,
+                "elapsed_ms": int((time.monotonic() - t0) * 1000),
+                "elevated": False,
+                "stdout": "",
+                "stderr": str(exc),
+            }
+
+        stdout = out_file.read_text(encoding="utf-8", errors="replace") if out_file.exists() else ""
+        stderr = err_file.read_text(encoding="utf-8", errors="replace") if err_file.exists() else ""
+        exit_code = int(code_file.read_text(encoding="utf-8").strip()) if code_file.exists() else 0
+        return {
+            "cwd": str(cwd),
+            "exit_code": exit_code,
+            "timed_out": False,
+            "elapsed_ms": int((time.monotonic() - t0) * 1000),
+            "elevated": True,
+            "stdout": truncate_text(stdout, cfg.max_output_chars),
+            "stderr": truncate_text(stderr, cfg.max_output_chars),
+        }
+
+
 def list_directory(path: Optional[str], cfg: AppConfig, max_entries: int = 200) -> Dict[str, Any]:
     target = resolve_and_check_path(path, cfg, must_exist=True, expect_dir=True)
     limit = max(1, min(int(max_entries), 1000))

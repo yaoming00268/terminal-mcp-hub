@@ -35,6 +35,19 @@ command allowlist, hard denylist, interactive approval popup, and `audit.log`.
 Supported tools: `run_command`, `list_directory`, `read_file`, `write_file`, `get_environment`, `get_policy_status`, `request_permission_change`.
 (Arguments may be placed inside `"arguments"` or directly at the top level of the JSON object.)
 
+```json
+{
+  "id": "req-admin-001",
+  "tool": "run_command",
+  "arguments": {
+    "command": "whoami /groups",
+    "cwd": "/path/to/workspace",
+    "run_as_admin": true
+  }
+}
+```
+Note: `run_as_admin: true` always prompts the user in the desktop GUI and then triggers Windows UAC.
+
 To ask the user to change permission mode (`review` / `auto` / `turbo`):
 ```json
 {

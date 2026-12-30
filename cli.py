@@ -39,6 +39,7 @@ CLI_TOOLS = [
                 "command": {"type": "string"},
                 "cwd": {"type": "string"},
                 "timeout_seconds": {"type": "integer"},
+                "run_as_admin": {"type": "boolean", "default": False},
             },
             "required": ["command"],
         },
@@ -171,6 +172,14 @@ def _headless_tool_call(name: str, args: Dict[str, Any], cfg: AppConfig) -> Dict
             return _json_result({"blocked": True, "action": decision.action, "reason": decision.reason}, is_error=True)
         return _json_result(write_text_file(resolved, str(args.get("content", "")), bool(args.get("append", False))))
     if name == "run_command":
+        if bool(args.get("run_as_admin", False)):
+            return _json_result(
+                {
+                    "blocked": True,
+                    "reason": "Administrator (UAC) elevation requires interactive approval in the desktop GUI.",
+                },
+                is_error=True,
+            )
         cmd = str(args.get("command", ""))
         cwd_raw = args.get("cwd") or cfg.default_cwd
         decision = evaluate_command(cmd, cwd_raw, cfg)
