@@ -627,35 +627,102 @@ class MainWindow(QMainWindow):
         vc.addLayout(opt_row)
         layout.addWidget(g_ctrl)
 
-        g_prompt = QGroupBox("发给 Gemini 桌面端的调用协议提示词（复制粘贴进已连接工作区文件夹的对话框即可使用）")
+        g_prompt = QGroupBox("Gemini 桌面端 Skill（符合 Skill 规范：名称 / 说明 / 指令，支持一键导出 SKILL.md 上传）")
         vp = QVBoxLayout(g_prompt)
+        form = QFormLayout()
+
+        name_row = QHBoxLayout()
+        self.txt_sk_name = QLineEdit("terminal-mcp-hub")
+        self.txt_sk_name.setReadOnly(True)
+        btn_cp_name = QPushButton("复制名称")
+        btn_cp_name.clicked.connect(lambda: self._copy_text(self.txt_sk_name.text()))
+        name_row.addWidget(self.txt_sk_name, 1)
+        name_row.addWidget(btn_cp_name)
+        form.addRow("名称：", name_row)
+
+        desc_row = QHBoxLayout()
+        self.txt_sk_desc = QLineEdit()
+        self.txt_sk_desc.setReadOnly(True)
+        btn_cp_desc = QPushButton("复制说明")
+        btn_cp_desc.clicked.connect(lambda: self._copy_text(self.txt_sk_desc.text()))
+        desc_row.addWidget(self.txt_sk_desc, 1)
+        desc_row.addWidget(btn_cp_desc)
+        form.addRow("说明：", desc_row)
+        vp.addLayout(form)
+
+        lbl_inst = QLabel("指令（粘贴到 Gemini「创建 Skill → 指令」；已包含终端、提权、切换权限模式及外部 MCP/Skill 调用）：")
+        lbl_inst.setStyleSheet("color:#94a3b8;font-size:12px;")
+        vp.addWidget(lbl_inst)
+
         self.txt_fq_prompt = QPlainTextEdit()
         self.txt_fq_prompt.setReadOnly(True)
         self.txt_fq_prompt.setFont(QFont("Consolas", 10))
         vp.addWidget(self.txt_fq_prompt, 1)
+
         pr_row = QHBoxLayout()
-        pr_row.addStretch()
-        btn_copy_prompt = QPushButton("复制 Gemini 协议提示词")
+        btn_export_sk = QPushButton("导出 SKILL.md 文件...")
+        btn_export_sk.clicked.connect(self._export_gemini_skill_md)
+        btn_copy_md = QPushButton("复制完整 SKILL.md")
+        btn_copy_md.clicked.connect(lambda: self._copy_text(self._build_gemini_skill_md()))
+        btn_copy_prompt = QPushButton("复制指令")
         btn_copy_prompt.setObjectName("primary")
         btn_copy_prompt.clicked.connect(lambda: self._copy_text(self.txt_fq_prompt.toPlainText()))
+        pr_row.addWidget(btn_export_sk)
+        pr_row.addWidget(btn_copy_md)
+        pr_row.addStretch()
         pr_row.addWidget(btn_copy_prompt)
         vp.addLayout(pr_row)
         layout.addWidget(g_prompt, 1)
         return w
 
-    def _refresh_fq_prompt(self) -> None:
+    def _build_gemini_skill_fields(self) -> tuple[str, str, str]:
         qdir = str(self.cfg.effective_queue_dir()).rstrip("\\")
-        prompt = (
-            f"当内置沙盒无法访问宿主机路径（如 %LOCALAPPDATA%、.dotnet、.cargo 或需要完整本机环境）时，"
-            f"请使用我已开启的纯本地文件队列 `{qdir}`（受本机 GUI 权限模式「请求审查 / 自动 / 极速」与审批弹窗管控）：\n"
-            f"1. 在 `{qdir}\\requests\\<唯一ID>.json` 写入 JSON 请求：\n"
-            f"   {{\"id\": \"req-001\", \"tool\": \"run_command\", \"arguments\": {{\"command\": \"<PowerShell命令>\", \"cwd\": \"{self.cfg.default_cwd}\"}}}}\n"
-            f"   支持工具：run_command、list_directory、read_file、write_file、get_environment、get_policy_status、request_permission_change。\n"
-            f"2. 如需调整权限模式，调用 request_permission_change（target_mode 为 review/auto/turbo，并附 reason），桌面端会弹窗让我确认。\n"
-            f"3. 等待并读取 `{qdir}\\responses\\<唯一ID>.json` 获取结果（含 ok、result/error）。\n"
-            f"4. 每次请求必须使用新的唯一 id（例如时间戳或递增编号）。"
+        cwd = self.cfg.default_cwd
+        name = "terminal-mcp-hub"
+        desc = (
+            "Use when the built-in sandbox cannot access real host paths or tools, when running Windows PowerShell "
+            "or Administrator (UAC) commands, when switching permission mode (review/auto/turbo), or when invoking "
+            "enabled external MCP servers and Agent skills via the local Terminal MCP Hub offline file queue."
         )
-        self.txt_fq_prompt.setPlainText(prompt)
+        instructions = (
+            f"Use the local offline Terminal MCP Hub file queue at `{qdir}` (zero network, governed by the host GUI).\n\n"
+            f"## Protocol\n"
+            f"1. Write a unique UTF-8 JSON file to `{qdir}\\requests\\<unique_id>.json`:\n"
+            f"   {{\"id\": \"req-<unique_id>\", \"tool\": \"<tool_name>\", \"arguments\": {{...}}}}\n"
+            f"2. Wait briefly and read `{qdir}\\responses\\<unique_id>.json` (`ok`, `result` or `error`).\n"
+            f"3. Always use a new unique `id` per request. Processed requests move to `archive/` automatically.\n\n"
+            f"## Available Tools\n"
+            f"- `run_command`: `{{\"command\": \"<PowerShell>\", \"cwd\": \"{cwd}\", \"timeout_seconds\": 120, \"run_as_admin\": false}}`\n"
+            f"  Set `run_as_admin: true` only when Administrator privileges are required (always asks user in GUI + UAC).\n"
+            f"- `list_directory` / `read_file` / `write_file` / `get_environment` / `get_policy_status`\n"
+            f"- `request_permission_change`: `{{\"target_mode\": \"review|auto|turbo\", \"reason\": \"<why>\"}}` (user confirms in GUI).\n"
+            f"- `list_external_mcps` / `list_external_mcp_tools` / `call_external_mcp_tool` (for enabled Antigravity/Agent MCPs).\n"
+            f"- `list_external_skills` / `read_external_skill` (load installed `SKILL.md` skills on demand).\n\n"
+            f"## Guardrails\n"
+            f"- If a response returns `blocked: true` or user denies, do not bypass; report the reason and ask the user.\n"
+            f"- If responses do not appear, ask the user to verify Terminal MCP Hub is listening on `{qdir}`."
+        )
+        return name, desc, instructions
+
+    def _build_gemini_skill_md(self) -> str:
+        name, desc, inst = self._build_gemini_skill_fields()
+        return f"---\nname: {name}\ndescription: {desc}\n---\n\n{inst}\n"
+
+    def _export_gemini_skill_md(self) -> None:
+        default_path = str(self.cfg.effective_queue_dir() / "SKILL.md")
+        path, _ = QFileDialog.getSaveFileName(self, "导出 SKILL.md", default_path, "Markdown (*.md);;All Files (*)")
+        if not path:
+            return
+        Path(path).write_text(self._build_gemini_skill_md(), encoding="utf-8")
+        self.statusBar().showMessage(f"已导出 SKILL.md：{path}", 3000)
+
+    def _refresh_fq_prompt(self) -> None:
+        name, desc, inst = self._build_gemini_skill_fields()
+        if hasattr(self, "txt_sk_name"):
+            self.txt_sk_name.setText(name)
+        if hasattr(self, "txt_sk_desc"):
+            self.txt_sk_desc.setText(desc)
+        self.txt_fq_prompt.setPlainText(inst)
 
     def _pick_fq_dir(self) -> None:
         d = QFileDialog.getExistingDirectory(self, "选择本地文件队列目录", self.txt_fq_dir.text() or self.cfg.default_cwd)
