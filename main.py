@@ -14,9 +14,32 @@ def _ensure_stdio() -> None:
 
 def main() -> int:
     _ensure_stdio()
-    from gui import run_gui
+    try:
+        from gui import run_gui
 
-    return run_gui()
+        return run_gui()
+    except Exception:
+        import ctypes
+        import traceback
+        from pathlib import Path
+
+        tb = traceback.format_exc()
+        err_file = Path(__file__).resolve().parent / "startup_error.log"
+        try:
+            err_file.write_text(tb, encoding="utf-8")
+        except Exception:
+            pass
+        if os.name == "nt":
+            try:
+                ctypes.windll.user32.MessageBoxW(
+                    0,
+                    f"Terminal MCP Hub failed to start.\n\nSee: {err_file}\n\n{tb[-800:]}",
+                    "Terminal MCP Hub Startup Error",
+                    0x10,
+                )
+            except Exception:
+                pass
+        return 1
 
 
 if __name__ == "__main__":
