@@ -175,6 +175,7 @@ class AppConfig:
 
     # Local File Queue (for connected folders, zero network/tunnel)
     file_queue_enabled: bool = True
+    file_queue_auto_discover: bool = True
     file_queue_dir: str = ""
     file_queue_poll_ms: int = 300
 

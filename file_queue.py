@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import datetime
 import json
+import os
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, List, Optional, Set
 
 from config import AppConfig
 
@@ -78,6 +79,39 @@ Always use a unique `id` per request (e.g. timestamp or counter) and wait for `r
 """
 
 
+def discover_gemini_mounted_folders() -> List[Path]:
+    """Read Gemini Desktop's connected_folders.json (Windows) without modifying it."""
+    local_app = os.environ.get("LOCALAPPDATA", "")
+    if not local_app:
+        return []
+    cf_path = Path(local_app) / "Gemini" / "connected_folders.json"
+    if not cf_path.is_file():
+        return []
+    try:
+        raw = json.loads(cf_path.read_text(encoding="utf-8-sig"))
+    except Exception:
+        return []
+    found: List[Path] = []
+    seen: Set[str] = set()
+    accounts = raw.get("accounts") if isinstance(raw, dict) else None
+    if isinstance(accounts, dict):
+        for acc in accounts.values():
+            if not isinstance(acc, dict):
+                continue
+            for item in acc.get("mounted") or []:
+                if not isinstance(item, str) or not item.strip():
+                    continue
+                try:
+                    p = Path(item).expanduser().resolve()
+                except OSError:
+                    continue
+                key = str(p).lower()
+                if key not in seen and p.is_dir():
+                    seen.add(key)
+                    found.append(p)
+    return found
+
+
 class FileQueueWatcher:
     def __init__(
         self,
@@ -98,6 +132,46 @@ class FileQueueWatcher:
 
     def queue_root(self) -> Path:
         return self.cfg.effective_queue_dir()
+
+    def active_queue_roots(self) -> List[Path]:
+        """Return primary queue dir plus all auto-discovered Gemini/workspace queue dirs."""
+        roots: List[Path] = []
+        seen: Set[str] = set()
+
+        def _add(p: Path) -> None:
+            try:
+                rp = p.resolve()
+            except OSError:
+                return
+            key = str(rp).lower()
+            if key not in seen:
+                seen.add(key)
+                roots.append(rp)
+
+        # Always include configured primary queue dir
+        primary = self.queue_root()
+        _add(primary)
+
+        if self.cfg.file_queue_auto_discover:
+            # Check allowed_roots -> <root>/.terminal_hub (only if it already exists)
+            for raw in self.cfg.allowed_roots:
+                if not raw or not raw.strip():
+                    continue
+                p = Path(raw).expanduser()
+                if (p / ".terminal_hub" / "requests").is_dir():
+                    _add(p / ".terminal_hub")
+                elif (p / "requests").is_dir():
+                    _add(p)
+
+            # Check every folder mounted in Gemini Desktop connected_folders.json
+            for mp in discover_gemini_mounted_folders():
+                if mp.name.lower() == ".terminal_hub":
+                    _add(mp)
+                elif (mp / ".terminal_hub" / "requests").is_dir():
+                    _add(mp / ".terminal_hub")
+                elif (mp / "requests").is_dir() and (mp / "responses").is_dir():
+                    _add(mp)
+        return roots
 
     def ensure_dirs(self) -> Path:
         root = self.queue_root()
@@ -249,18 +323,23 @@ class FileQueueWatcher:
             try:
                 while not self._stop_event.is_set():
                     try:
-                        cur_root = self.ensure_dirs()
-                        req_dir = cur_root / "requests"
-                        resp_dir = cur_root / "responses"
-                        archive_dir = cur_root / "archive"
-                        files = sorted(
-                            (p for p in req_dir.iterdir() if p.is_file() and p.suffix.lower() == ".json" and not p.name.startswith(".")),
-                            key=lambda p: p.stat().st_mtime,
-                        )
-                        for f in files:
-                            if self._stop_event.is_set():
-                                break
-                            self._process_one(f, resp_dir, archive_dir)
+                        self.ensure_dirs()
+                        for cur_root in self.active_queue_roots():
+                            req_dir = cur_root / "requests"
+                            if not req_dir.is_dir():
+                                continue
+                            resp_dir = cur_root / "responses"
+                            archive_dir = cur_root / "archive"
+                            resp_dir.mkdir(parents=True, exist_ok=True)
+                            archive_dir.mkdir(parents=True, exist_ok=True)
+                            files = sorted(
+                                (p for p in req_dir.iterdir() if p.is_file() and p.suffix.lower() == ".json" and not p.name.startswith(".")),
+                                key=lambda p: p.stat().st_mtime,
+                            )
+                            for f in files:
+                                if self._stop_event.is_set():
+                                    break
+                                self._process_one(f, resp_dir, archive_dir)
                     except Exception:
                         pass
                     interval = max(0.1, min(self.cfg.file_queue_poll_ms / 1000.0, 5.0))

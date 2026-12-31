@@ -610,9 +610,12 @@ class MainWindow(QMainWindow):
         vc.addLayout(dir_row)
 
         opt_row = QHBoxLayout()
-        self.chk_fq_auto = QCheckBox("启动 GUI 时自动开启本地文件队列")
+        self.chk_fq_auto = QCheckBox("启动时自动开启")
         self.chk_fq_auto.setChecked(self.cfg.file_queue_enabled)
         self.chk_fq_auto.toggled.connect(self._on_fq_auto_toggled)
+        self.chk_fq_discover = QCheckBox("自动同时监听全部 Gemini 已连接文件夹（免手动切换目录）")
+        self.chk_fq_discover.setChecked(self.cfg.file_queue_auto_discover)
+        self.chk_fq_discover.toggled.connect(self._on_fq_discover_toggled)
         self.lbl_fq_status = QLabel("● 未启动")
         self.lbl_fq_status.setStyleSheet("color:#94a3b8;font-weight:700;")
         self.lbl_fq_stats = QLabel("已处理：0")
@@ -620,11 +623,17 @@ class MainWindow(QMainWindow):
         btn_fq_test = QPushButton("发送测试请求 (get_environment)")
         btn_fq_test.clicked.connect(self._send_fq_test)
         opt_row.addWidget(self.chk_fq_auto)
+        opt_row.addWidget(self.chk_fq_discover)
         opt_row.addStretch()
         opt_row.addWidget(self.lbl_fq_stats)
         opt_row.addWidget(self.lbl_fq_status)
         opt_row.addWidget(btn_fq_test)
         vc.addLayout(opt_row)
+
+        self.lbl_fq_roots = QLabel()
+        self.lbl_fq_roots.setWordWrap(True)
+        self.lbl_fq_roots.setStyleSheet("color:#94a3b8;font-size:12px;")
+        vc.addWidget(self.lbl_fq_roots)
         layout.addWidget(g_ctrl)
 
         g_prompt = QGroupBox("Gemini 桌面端 Skill（符合 Skill 规范：名称 / 说明 / 指令，支持一键导出 SKILL.md 上传）")
@@ -723,6 +732,7 @@ class MainWindow(QMainWindow):
         if hasattr(self, "txt_sk_desc"):
             self.txt_sk_desc.setText(desc)
         self.txt_fq_prompt.setPlainText(inst)
+        self._refresh_fq_roots_label()
 
     def _pick_fq_dir(self) -> None:
         d = QFileDialog.getExistingDirectory(self, "选择本地文件队列目录", self.txt_fq_dir.text() or self.cfg.default_cwd)
@@ -754,6 +764,17 @@ class MainWindow(QMainWindow):
         self.cfg.file_queue_enabled = checked
         self.cfg.save()
 
+    def _on_fq_discover_toggled(self, checked: bool) -> None:
+        self.cfg.file_queue_auto_discover = checked
+        self.cfg.save()
+        self._refresh_fq_roots_label()
+
+    def _refresh_fq_roots_label(self) -> None:
+        if not hasattr(self, "lbl_fq_roots"):
+            return
+        roots = [str(p) for p in self.file_queue.active_queue_roots()]
+        self.lbl_fq_roots.setText(f"当前同时监听的队列目录 ({len(roots)})：" + "  |  ".join(roots))
+
     def _on_fq_status_ui(self, running: bool, info: str) -> None:
         if running:
             self.lbl_fq_status.setText("● 监听中")
@@ -767,6 +788,7 @@ class MainWindow(QMainWindow):
             self.btn_toggle_fq.setObjectName("primary")
         self.btn_toggle_fq.style().unpolish(self.btn_toggle_fq)
         self.btn_toggle_fq.style().polish(self.btn_toggle_fq)
+        self._refresh_fq_roots_label()
 
     def _on_fq_processed_ui(self, desc: str, ok: bool) -> None:
         tag = "成功" if ok else "拦截/失败"
