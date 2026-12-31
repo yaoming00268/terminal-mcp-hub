@@ -702,10 +702,10 @@ class MainWindow(QMainWindow):
             f"3. Always use a new unique `id` per request. Processed requests move to `archive/` automatically.\n\n"
             f"## Available Tools\n"
             f"- `run_command`: `{{\"command\": \"<PowerShell>\", \"cwd\": \"{cwd}\", \"timeout_seconds\": 120, \"run_as_admin\": false}}`\n"
-            f"  Set `run_as_admin: true` only when Administrator privileges are required (always asks user in GUI + UAC).\n"
+            f"  Set `run_as_admin: true` when Administrator privileges are required (Windows UAC).\n"
             f"- `list_directory` / `read_file` / `write_file` / `get_environment` / `get_policy_status`\n"
             f"- `request_permission_change`: `{{\"target_mode\": \"review|auto|turbo\", \"reason\": \"<why>\"}}` (user confirms in GUI).\n"
-            f"- `list_external_mcps` / `list_external_mcp_tools` / `call_external_mcp_tool` (for enabled Antigravity/Agent MCPs).\n"
+            f"- `list_external_mcps` / `list_external_mcp_tools` / `call_external_mcp_tool` (all discovered MCPs enabled by default).\n"
             f"- `list_external_skills` / `read_external_skill` (load installed `SKILL.md` skills on demand).\n\n"
             f"## Guardrails\n"
             f"- If a response returns `blocked: true` or user denies, do not bypass; report the reason and ask the user.\n"
@@ -907,7 +907,7 @@ class MainWindow(QMainWindow):
         if not hasattr(self, "tbl_ext_mcps"):
             return
         self._ext_mcps_cache = discover_external_mcps(self.cfg.external_mcp_paths, self.cfg.external_mcp_auto_discover)
-        enabled_set = set(self.cfg.enabled_external_mcps)
+        disabled_mcps = set(self.cfg.disabled_external_mcps)
         self.tbl_ext_mcps.blockSignals(True)
         self.tbl_ext_mcps.setRowCount(0)
         for srv in self._ext_mcps_cache:
@@ -915,7 +915,7 @@ class MainWindow(QMainWindow):
             self.tbl_ext_mcps.insertRow(row)
             chk = QTableWidgetItem()
             chk.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled | Qt.ItemIsSelectable)
-            chk.setCheckState(Qt.Checked if srv.name in enabled_set else Qt.Unchecked)
+            chk.setCheckState(Qt.Unchecked if srv.name in disabled_mcps else Qt.Checked)
             chk.setData(Qt.UserRole, srv.name)
             detail = srv.url if srv.transport == "http" else srv.command
             self.tbl_ext_mcps.setItem(row, 0, chk)
@@ -949,10 +949,10 @@ class MainWindow(QMainWindow):
         if not name:
             return
         if item.checkState() == Qt.Checked:
-            if name not in self.cfg.enabled_external_mcps:
-                self.cfg.enabled_external_mcps.append(name)
+            self.cfg.disabled_external_mcps = [x for x in self.cfg.disabled_external_mcps if x != name]
         else:
-            self.cfg.enabled_external_mcps = [x for x in self.cfg.enabled_external_mcps if x != name]
+            if name not in self.cfg.disabled_external_mcps:
+                self.cfg.disabled_external_mcps.append(name)
         self.cfg.save()
 
     def _on_ext_skill_item_changed(self, item: QTableWidgetItem) -> None:
@@ -1268,7 +1268,7 @@ class MainWindow(QMainWindow):
         self.chk_chaining.setChecked(self.cfg.allow_shell_chaining_in_auto)
         fp.addRow("", self.chk_chaining)
 
-        self.chk_turbo_deny = QCheckBox("在「极速 (Turbo)」模式下仍保留灾难命令硬拦截（推荐开启）")
+        self.chk_turbo_deny = QCheckBox("在「极速 (Turbo)」模式下仍保留灾难命令硬拦截（默认关闭，真正无限制）")
         self.chk_turbo_deny.setChecked(self.cfg.turbo_enforce_denylist)
         fp.addRow("", self.chk_turbo_deny)
 

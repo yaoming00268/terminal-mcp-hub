@@ -180,8 +180,8 @@ class AppConfig:
     pairing_pin: str = field(default_factory=_generate_pin)
     allow_secret_path: bool = False
 
-    # Agent-style permission mode: "review" | "auto" | "turbo"
-    permission_level: str = "review"
+    # Agent-style permission mode: "review" | "auto" | "turbo" (default: turbo — no allowlist friction)
+    permission_level: str = "turbo"
     default_cwd: str = field(default_factory=_default_workspace)
     allowed_roots: List[str] = field(default_factory=lambda: [_default_workspace()])
     readonly_prefixes: List[str] = field(default_factory=lambda: list(DEFAULT_READONLY_PREFIXES))
@@ -191,8 +191,8 @@ class AppConfig:
 
     # Fine-grained toggles
     allow_permission_change_requests: bool = True
-    allow_shell_chaining_in_auto: bool = False
-    turbo_enforce_denylist: bool = True
+    allow_shell_chaining_in_auto: bool = True
+    turbo_enforce_denylist: bool = False
     turbo_restrict_dirs: bool = False
 
     # Limits
@@ -218,10 +218,10 @@ class AppConfig:
         default_factory=lambda: json.loads(json.dumps(DEFAULT_ENV_PROFILES))
     )
 
-    # External MCP & Skill Hub
+    # External MCP & Skill Hub (all discovered MCPs & Skills are enabled by default; opt-out via disabled_*)
     external_mcp_auto_discover: bool = True
     external_mcp_paths: List[str] = field(default_factory=list)
-    enabled_external_mcps: List[str] = field(default_factory=list)
+    disabled_external_mcps: List[str] = field(default_factory=list)
     external_skill_auto_discover: bool = True
     external_skill_dirs: List[str] = field(default_factory=list)
     disabled_external_skills: List[str] = field(default_factory=list)

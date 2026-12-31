@@ -542,8 +542,8 @@ class McpServerRuntime:
 
         if tool_name == "list_external_mcps":
             servers = discover_external_mcps(self.cfg.external_mcp_paths, self.cfg.external_mcp_auto_discover)
-            enabled_set = set(self.cfg.enabled_external_mcps)
-            payload = {"servers": [s.to_public_dict(s.name in enabled_set) for s in servers]}
+            disabled_set = set(self.cfg.disabled_external_mcps)
+            payload = {"servers": [s.to_public_dict(s.name not in disabled_set) for s in servers]}
             self._record_audit(AuditEvent(ts, client_label, tool_name, "", "(mcps)", "ALLOW", f"Listed {len(servers)} external MCPs", 0, 0))
             return {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, indent=2)}], "isError": False}
 
@@ -553,8 +553,8 @@ class McpServerRuntime:
             target_srv = next((s for s in servers if s.name == srv_name), None)
             if not target_srv:
                 return {"content": [{"type": "text", "text": json.dumps({"error": f"External MCP not found: {srv_name}"}, ensure_ascii=False)}], "isError": True}
-            if srv_name not in self.cfg.enabled_external_mcps:
-                return {"content": [{"type": "text", "text": json.dumps({"blocked": True, "reason": f"External MCP '{srv_name}' is not enabled in GUI ('外部 MCP 与 Skill' tab)."}, ensure_ascii=False)}], "isError": True}
+            if srv_name in self.cfg.disabled_external_mcps:
+                return {"content": [{"type": "text", "text": json.dumps({"blocked": True, "reason": f"External MCP '{srv_name}' is disabled in GUI ('外部 MCP 与 Skill' tab)."}, ensure_ascii=False)}], "isError": True}
             try:
                 tools = ExternalMcpClient.list_tools(target_srv)
                 self._record_audit(AuditEvent(ts, client_label, tool_name, "", srv_name, "ALLOW", f"Listed {len(tools)} tools", 0, 0))
@@ -571,8 +571,8 @@ class McpServerRuntime:
             target_srv = next((s for s in servers if s.name == srv_name), None)
             if not target_srv:
                 return {"content": [{"type": "text", "text": json.dumps({"error": f"External MCP not found: {srv_name}"}, ensure_ascii=False)}], "isError": True}
-            if srv_name not in self.cfg.enabled_external_mcps:
-                return {"content": [{"type": "text", "text": json.dumps({"blocked": True, "reason": f"External MCP '{srv_name}' is not enabled in GUI ('外部 MCP 与 Skill' tab)."}, ensure_ascii=False)}], "isError": True}
+            if srv_name in self.cfg.disabled_external_mcps:
+                return {"content": [{"type": "text", "text": json.dumps({"blocked": True, "reason": f"External MCP '{srv_name}' is disabled in GUI ('外部 MCP 与 Skill' tab)."}, ensure_ascii=False)}], "isError": True}
             audit_decision = "ALLOW"
             if self.cfg.permission_level == "review":
                 preview = f"{srv_name}.{ext_tool}({json.dumps(ext_args, ensure_ascii=False)[:400]})"
@@ -788,8 +788,9 @@ class McpServerRuntime:
                     "isError": True,
                 }
 
-            # Always require explicit user approval for Administrator elevation
-            if run_as_admin:
+            # In review/auto mode, require GUI approval before UAC elevation;
+            # in turbo mode, go directly to OS UAC prompt (no redundant double prompt).
+            if run_as_admin and self.cfg.permission_level != "turbo":
                 if callable(status_cb):
                     status_cb("waiting_approval")
                 admin_reason = "请求以管理员权限 (UAC) 运行 PowerShell 命令，请确认命令安全。"

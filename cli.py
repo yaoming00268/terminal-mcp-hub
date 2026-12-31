@@ -185,8 +185,8 @@ def _headless_tool_call(name: str, args: Dict[str, Any], cfg: AppConfig) -> Dict
         from mcp_registry import discover_external_mcps
 
         servers = discover_external_mcps(cfg.external_mcp_paths, cfg.external_mcp_auto_discover)
-        enabled = set(cfg.enabled_external_mcps)
-        return _json_result({"servers": [s.to_public_dict(s.name in enabled) for s in servers]})
+        disabled = set(cfg.disabled_external_mcps)
+        return _json_result({"servers": [s.to_public_dict(s.name not in disabled) for s in servers]})
     if name == "list_external_mcp_tools":
         from mcp_registry import ExternalMcpClient, discover_external_mcps
 
@@ -195,7 +195,7 @@ def _headless_tool_call(name: str, args: Dict[str, Any], cfg: AppConfig) -> Dict
         target_srv = next((s for s in servers if s.name == srv_name), None)
         if not target_srv:
             return _json_result({"error": f"External MCP not found: {srv_name}"}, is_error=True)
-        if srv_name not in cfg.enabled_external_mcps:
+        if srv_name in cfg.disabled_external_mcps:
             return _json_result({"blocked": True, "reason": f"External MCP '{srv_name}' is disabled. Enable via `terminal-mcp-cli mcps enable {srv_name}` or GUI."}, is_error=True)
         try:
             return _json_result({"server": srv_name, "tools": ExternalMcpClient.list_tools(target_srv)})
@@ -211,7 +211,7 @@ def _headless_tool_call(name: str, args: Dict[str, Any], cfg: AppConfig) -> Dict
         target_srv = next((s for s in servers if s.name == srv_name), None)
         if not target_srv:
             return _json_result({"error": f"External MCP not found: {srv_name}"}, is_error=True)
-        if srv_name not in cfg.enabled_external_mcps:
+        if srv_name in cfg.disabled_external_mcps:
             return _json_result({"blocked": True, "reason": f"External MCP '{srv_name}' is disabled. Enable via `terminal-mcp-cli mcps enable {srv_name}` or GUI."}, is_error=True)
         if cfg.permission_level == "review":
             return _json_result({"blocked": True, "reason": "Review mode in headless CLI blocks external MCP calls. Switch mode to auto/turbo or use the desktop GUI."}, is_error=True)
@@ -473,18 +473,18 @@ def _cmd_mcps(args: argparse.Namespace) -> int:
     action = args.mcp_action
     if action == "list":
         servers = discover_external_mcps(cfg.external_mcp_paths, cfg.external_mcp_auto_discover)
-        enabled = set(cfg.enabled_external_mcps)
-        print(json.dumps([s.to_public_dict(s.name in enabled) for s in servers], ensure_ascii=False, indent=2))
+        disabled = set(cfg.disabled_external_mcps)
+        print(json.dumps([s.to_public_dict(s.name not in disabled) for s in servers], ensure_ascii=False, indent=2))
         return 0
     if action == "enable":
-        if args.server not in cfg.enabled_external_mcps:
-            cfg.enabled_external_mcps.append(args.server)
-            cfg.save(cfg_path)
+        cfg.disabled_external_mcps = [x for x in cfg.disabled_external_mcps if x != args.server]
+        cfg.save(cfg_path)
         print(f"Enabled external MCP: {args.server}")
         return 0
     if action == "disable":
-        cfg.enabled_external_mcps = [x for x in cfg.enabled_external_mcps if x != args.server]
-        cfg.save(cfg_path)
+        if args.server not in cfg.disabled_external_mcps:
+            cfg.disabled_external_mcps.append(args.server)
+            cfg.save(cfg_path)
         print(f"Disabled external MCP: {args.server}")
         return 0
     if action == "tools":
