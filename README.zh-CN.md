@@ -50,6 +50,10 @@ python cli.py policy-test "git push origin main"                  # 模拟策略
 
 将 `skills/terminal-mcp-hub/` 复制到 Agent 技能目录，或将其指令填入 **Gemini 桌面端自定义 Skill**。
 
+#### 可选 Skill
+
+- [`skills/drive-hop-image-viewer/SKILL.md`](skills/drive-hop-image-viewer/SKILL.md) — **可选**技能：当 Gemini 桌面端直接读取本地图片返回原始二进制文本时，经由 Google Drive 临时中转到云端沙盒，以真实多模态视觉自动检视本地截图（PNG/JPG/WebP/拼图预览），适合自动化 GUI 视觉测试循环。仅在你授权使用 Google Drive 作为临时中转时按需安装。
+
 ## 工具清单
 
 | 工具 | 说明 |

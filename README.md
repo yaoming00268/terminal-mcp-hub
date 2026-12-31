@@ -50,6 +50,10 @@ python cli.py policy-test "git push origin main"                  # Test policy 
 
 Copy `skills/terminal-mcp-hub/` into your agent's skills directory, or paste its instructions into Gemini Desktop's custom **Skill** creator.
 
+#### Optional Skills
+
+- [`skills/drive-hop-image-viewer/SKILL.md`](skills/drive-hop-image-viewer/SKILL.md) — **Optional** skill for Gemini Desktop users who want automated multimodal visual inspection of local screenshots/images (PNG/JPG/WebP/contact sheets) via a temporary Google Drive hop when direct local image reads return raw binary text. Only install it if you authorize Google Drive as a temporary transfer hop.
+
 ## MCP Tools
 
 | Tool | Description |

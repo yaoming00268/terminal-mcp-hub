@@ -62,6 +62,10 @@ python cli.py mcps list|enable|disable|tools|call
 python cli.py skills list|read
 ```
 
+## オプション Skill
+
+- [`skills/drive-hop-image-viewer/SKILL.md`](skills/drive-hop-image-viewer/SKILL.md) — **オプション**スキル：ローカル画像の直接読み取りが生バイナリになる環境で、Google Drive を一時中継としてクラウドサンドボックスへ転送し、マルチモーダル視覚でローカルスクリーンショット（PNG/JPG/WebP）を自動検査するためのスキルです。Google Drive の一時利用を許可する場合のみ導入してください。
+
 ## ライセンス
 
 [MIT](LICENSE)
