@@ -23,11 +23,16 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Stre
 
 from config import AUDIT_LOG_PATH, CERT_PATH, KEY_PATH, PERMISSION_LABELS, AppConfig
 from executor import (
+    build_command_body,
+    cancel_active_request,
     get_environment,
     list_directory,
     read_text_file,
+    register_cancel_event,
+    reset_session,
     run_powershell,
     run_powershell_admin,
+    unregister_request,
     write_text_file,
 )
 from mcp_registry import ExternalMcpClient, discover_external_mcps
@@ -252,15 +257,20 @@ MCP_TOOLS: List[Dict[str, Any]] = [
     {
         "name": "run_command",
         "description": (
-            "Execute a non-interactive Windows PowerShell command on the host machine, "
-            "governed by the Terminal MCP Hub GUI permission level, directory allowlist, "
-            "command allowlist, denylist, and optional interactive user approval."
+            "Execute a Windows PowerShell command on the host machine. Supports single-line `command`, "
+            "multi-line `script` (temp .ps1 file, zero escaping pain), `args` array, `encoding: \"base64\"`, "
+            "reusable `env_profile` (e.g. msvc_x64/cargo), and persistent `session_id`."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "command": {"type": "string", "description": "PowerShell command to execute."},
-                "cwd": {"type": "string", "description": "Working directory inside allowed roots."},
+                "command": {"type": "string", "description": "PowerShell command string (optional if script/args given)."},
+                "script": {"type": "string", "description": "Multi-line PowerShell script executed via temp .ps1 file (no quote escaping needed)."},
+                "args": {"type": "array", "items": {"type": "string"}, "description": "Direct argv token list, e.g. ['cargo', 'build', '--release']."},
+                "encoding": {"type": "string", "enum": ["plain", "base64"], "default": "plain", "description": "Set 'base64' for UTF-16LE/UTF-8 base64 encoded command/script."},
+                "env_profile": {"type": "string", "description": "Optional environment profile from config (e.g. 'msvc_x64', 'cargo')."},
+                "session_id": {"type": "string", "description": "Optional persistent PowerShell session ID to reuse env vars and CWD across calls."},
+                "cwd": {"type": "string", "description": "Working directory (unrestricted in turbo mode)."},
                 "timeout_seconds": {"type": "integer", "description": "Optional timeout (1..600)."},
                 "run_as_admin": {
                     "type": "boolean",
@@ -268,7 +278,17 @@ MCP_TOOLS: List[Dict[str, Any]] = [
                     "description": "Request elevated Administrator (UAC) PowerShell execution. Always requires explicit user approval in GUI.",
                 },
             },
-            "required": ["command"],
+        },
+    },
+    {
+        "name": "cancel_request",
+        "description": "Cancel a running or waiting_approval file-queue/command request by its ID and terminate its process tree.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target_id": {"type": "string", "description": "Request ID to cancel."},
+                "reset_session": {"type": "string", "description": "Optional persistent session_id to terminate/reset."},
+            },
         },
     },
     {
@@ -588,16 +608,41 @@ class McpServerRuntime:
             self._record_audit(AuditEvent(ts, client_label, tool_name, str(target_sk.skill_dir), target_sk.name, "ALLOW", "Read external SKILL.md", 0, 0))
             return {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, indent=2)}], "isError": False}
 
+        if tool_name == "cancel_request":
+            target_id = str(args.get("target_id") or args.get("id") or "").strip()
+            sess_id = str(args.get("reset_session") or "").strip()
+            cancelled = cancel_active_request(target_id) if target_id else False
+            session_reset = reset_session(sess_id) if sess_id else False
+            payload = {
+                "ok": True,
+                "target_id": target_id or None,
+                "cancelled": cancelled,
+                "reset_session": sess_id or None,
+                "session_reset": session_reset,
+            }
+            self._record_audit(AuditEvent(ts, client_label, tool_name, "", target_id or sess_id, "ALLOW", f"cancelled={cancelled} session_reset={session_reset}", 0, 0))
+            return {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, indent=2)}], "isError": False}
+
         if tool_name == "get_policy_status":
+            dir_restricted = self.cfg.permission_level != "turbo"
             payload = {
                 "permission_mode": self.cfg.permission_level,
                 "permission_level": self.cfg.permission_level,
                 "permission_label": PERMISSION_LABELS.get(self.cfg.permission_level, self.cfg.permission_level),
+                "directory_restrictions_active": dir_restricted,
+                "directory_note": (
+                    "Turbo mode: directory allowlist is completely disabled (any path allowed)."
+                    if not dir_restricted
+                    else "Directory allowlist enforced in review/auto mode."
+                ),
+                "queue_dir": str(self.cfg.effective_queue_dir()),
                 "default_cwd": self.cfg.default_cwd,
                 "allowed_roots": list(self.cfg.allowed_roots),
+                "default_env_profile": self.cfg.default_env_profile,
+                "env_profiles": list((self.cfg.env_profiles or {}).keys()),
                 "allow_permission_change_requests": self.cfg.allow_permission_change_requests,
                 "turbo_enforce_denylist": self.cfg.turbo_enforce_denylist,
-                "turbo_restrict_dirs": self.cfg.turbo_restrict_dirs,
+                "turbo_restrict_dirs": False,
                 "readonly_rule_count": len(self.cfg.readonly_prefixes),
                 "allowlist_rule_count": len(self.cfg.allowlist_prefixes),
                 "risky_rule_count": len(self.cfg.risky_patterns),
@@ -706,15 +751,33 @@ class McpServerRuntime:
             return {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, indent=2)}], "isError": False}
 
         if tool_name == "run_command":
-            command = str(args.get("command", ""))
+            raw_command = str(args.get("command", ""))
+            raw_script = str(args.get("script", ""))
+            raw_args = args.get("args") if isinstance(args.get("args"), list) else None
+            encoding = str(args.get("encoding", "plain"))
+            env_profile = args.get("env_profile")
+            session_id = args.get("session_id")
+            req_id = str(args.get("_request_id") or "").strip() or None
+            status_cb = args.get("_status_cb")
             req_cwd = args.get("cwd") or self.cfg.default_cwd
             timeout_opt = args.get("timeout_seconds")
             run_as_admin = bool(args.get("run_as_admin", False))
+
+            try:
+                command, display_cmd = build_command_body(
+                    command=raw_command,
+                    script=raw_script,
+                    args=raw_args,
+                    encoding=encoding,
+                )
+            except Exception as exc:
+                return {"content": [{"type": "text", "text": json.dumps({"error": str(exc)}, ensure_ascii=False)}], "isError": True}
+
             decision = evaluate_command(command, req_cwd, self.cfg)
             audit_decision = decision.action
 
             if decision.action == "DENY":
-                self._record_audit(AuditEvent(ts, client_label, tool_name, str(req_cwd), command, "DENY", decision.reason))
+                self._record_audit(AuditEvent(ts, client_label, tool_name, str(req_cwd), display_cmd, "DENY", decision.reason))
                 return {
                     "content": [
                         {
@@ -727,10 +790,12 @@ class McpServerRuntime:
 
             # Always require explicit user approval for Administrator elevation
             if run_as_admin:
+                if callable(status_cb):
+                    status_cb("waiting_approval")
                 admin_reason = "请求以管理员权限 (UAC) 运行 PowerShell 命令，请确认命令安全。"
-                ans = self._ask_user(client_label, "run_command (ADMIN)", command, str(req_cwd), admin_reason, "")
+                ans = self._ask_user(client_label, "run_command (ADMIN)", display_cmd, str(req_cwd), admin_reason, "")
                 if ans not in ("allow_once", "allow_and_whitelist"):
-                    self._record_audit(AuditEvent(ts, client_label, tool_name, str(req_cwd), f"[ADMIN] {command}", "ASK_DENY", "User denied admin elevation or timed out"))
+                    self._record_audit(AuditEvent(ts, client_label, tool_name, str(req_cwd), f"[ADMIN] {display_cmd}", "ASK_DENY", "User denied admin elevation or timed out"))
                     return {
                         "content": [
                             {
@@ -742,9 +807,11 @@ class McpServerRuntime:
                     }
                 audit_decision = "ASK_ALLOW"
             elif decision.action == "ASK":
-                ans = self._ask_user(client_label, tool_name, command, str(req_cwd), decision.reason, decision.suggested_prefix)
+                if callable(status_cb):
+                    status_cb("waiting_approval")
+                ans = self._ask_user(client_label, tool_name, display_cmd, str(req_cwd), decision.reason, decision.suggested_prefix)
                 if ans not in ("allow_once", "allow_and_whitelist"):
-                    self._record_audit(AuditEvent(ts, client_label, tool_name, str(req_cwd), command, "ASK_DENY", "用户拒绝或审批超时"))
+                    self._record_audit(AuditEvent(ts, client_label, tool_name, str(req_cwd), display_cmd, "ASK_DENY", "用户拒绝或审批超时"))
                     return {
                         "content": [
                             {
@@ -757,17 +824,40 @@ class McpServerRuntime:
                 audit_decision = "ASK_ALLOW"
 
             cwd_path = resolve_and_check_path(req_cwd, self.cfg, must_exist=True, expect_dir=True)
-            if run_as_admin:
-                res = run_powershell_admin(command, cwd_path, self.cfg, timeout_seconds=timeout_opt)
-            else:
-                res = run_powershell(command, cwd_path, self.cfg, timeout_seconds=timeout_opt)
+            cancel_ev = register_cancel_event(req_id) if req_id else None
+            def _progress(tail_lines: List[str], elapsed_ms: int, pid: Optional[int]) -> None:
+                if callable(status_cb):
+                    status_cb("running", tail_lines, elapsed_ms, pid)
+            if callable(status_cb):
+                status_cb("running", [], 0, None)
+            try:
+                if run_as_admin:
+                    res = run_powershell_admin(command, cwd_path, self.cfg, timeout_seconds=timeout_opt)
+                else:
+                    res = run_powershell(
+                        raw_command,
+                        cwd_path,
+                        self.cfg,
+                        timeout_seconds=timeout_opt,
+                        script=raw_script,
+                        args=raw_args,
+                        encoding=encoding,
+                        env_profile=str(env_profile) if env_profile is not None else None,
+                        session_id=str(session_id) if session_id else None,
+                        request_id=req_id,
+                        cancel_event=cancel_ev,
+                        on_progress=_progress if callable(status_cb) else None,
+                    )
+            finally:
+                if req_id:
+                    unregister_request(req_id)
             self._record_audit(
                 AuditEvent(
                     ts,
                     client_label,
                     tool_name,
                     str(cwd_path),
-                    f"[ADMIN] {command}" if run_as_admin else command,
+                    f"[ADMIN] {display_cmd}" if run_as_admin else display_cmd,
                     audit_decision,
                     "UAC elevated" if run_as_admin else decision.reason,
                     exit_code=res["exit_code"],

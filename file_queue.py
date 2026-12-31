@@ -13,12 +13,13 @@ from config import AppConfig
 PROTOCOL_TEXT = """# Local File Queue Protocol (Terminal MCP Hub)
 
 This folder is monitored locally by **Terminal MCP Hub** (zero tunnel, zero public network).
-Every request is strictly governed by the GUI's permission level, directory allowlist,
-command allowlist, hard denylist, interactive approval popup, and `audit.log`.
+By default it lives at `%LOCALAPPDATA%\\TerminalMcpHub\\queue` — completely decoupled from
+business project folders so repos stay clean and folders can be deleted anytime.
 
 ## Directories
 - `requests/`  — Write `<id>.json` here to submit a request.
-- `responses/` — Poll `<id>.json` here for the result.
+- `status/`    — Live status `<id>.json` (`queued` / `waiting_approval` / `running` / `completed` / `cancelled` / `failed`), elapsed time, and last 20 stdout/stderr lines.
+- `responses/` — Final result `<id>.json`.
 - `archive/`   — Processed requests are moved here automatically.
 
 ## Request JSON Format
@@ -28,54 +29,34 @@ command allowlist, hard denylist, interactive approval popup, and `audit.log`.
   "tool": "run_command",
   "arguments": {
     "command": "git status",
-    "cwd": "/path/to/workspace",
+    "cwd": "G:\\my-project",
     "timeout_seconds": 120
   }
 }
 ```
+Complex commands require zero quoting gymnastics:
+- `"script": "multi-line PowerShell..."` (auto-executed via temp `.ps1` file)
+- `"args": ["cargo", "build", "--release"]` (direct argv invocation)
+- `"encoding": "base64"` (UTF-16LE `-EncodedCommand` or UTF-8 base64)
+- `"env_profile": "msvc_x64"` (built-in: `msvc_x64`, `cargo`, or custom profiles in `config.json`)
+- `"session_id": "build"` (reuses a persistent PowerShell session preserving env vars & CWD)
+
 Supported tools:
-- Terminal & files: `run_command` (supports `run_as_admin`), `list_directory`, `read_file`, `write_file`, `get_environment`, `get_policy_status`
+- Terminal & files: `run_command` (supports `script`, `args`, `encoding`, `env_profile`, `session_id`, `run_as_admin`), `cancel_request`, `list_directory`, `read_file`, `write_file`, `get_environment`, `get_policy_status`
 - Permission control: `request_permission_change` (`review` / `auto` / `turbo`)
 - External MCP hub: `list_external_mcps`, `list_external_mcp_tools`, `call_external_mcp_tool`
 - External Skill hub: `list_external_skills`, `read_external_skill`
-(Arguments may be placed inside `"arguments"` or directly at the top level of the JSON object.)
 
+In `turbo` mode, **all directory allowlist restrictions are completely disabled** — pass any `cwd` or file path freely.
+
+To cancel a running request:
 ```json
 {
-  "id": "req-admin-001",
-  "tool": "run_command",
-  "arguments": {
-    "command": "whoami /groups",
-    "cwd": "/path/to/workspace",
-    "run_as_admin": true
-  }
+  "id": "cancel-001",
+  "tool": "cancel_request",
+  "arguments": { "target_id": "req-001" }
 }
 ```
-Note: `run_as_admin: true` always prompts the user in the desktop GUI and then triggers Windows UAC.
-
-To ask the user to change permission mode (`review` / `auto` / `turbo`):
-```json
-{
-  "id": "req-perm-001",
-  "tool": "request_permission_change",
-  "arguments": {
-    "target_mode": "auto",
-    "reason": "Run build and test commands without pausing on each step."
-  }
-}
-```
-
-## Response JSON Format
-```json
-{
-  "id": "req-001",
-  "ok": true,
-  "tool": "run_command",
-  "timestamp": "2026-12-30 14:50:00",
-  "result": { ... }
-}
-```
-Always use a unique `id` per request (e.g. timestamp or counter) and wait for `responses/<id>.json`.
 """
 
 
@@ -176,6 +157,7 @@ class FileQueueWatcher:
     def ensure_dirs(self) -> Path:
         root = self.queue_root()
         (root / "requests").mkdir(parents=True, exist_ok=True)
+        (root / "status").mkdir(parents=True, exist_ok=True)
         (root / "responses").mkdir(parents=True, exist_ok=True)
         (root / "archive").mkdir(parents=True, exist_ok=True)
         proto_path = root / "PROTOCOL.md"
@@ -183,12 +165,25 @@ class FileQueueWatcher:
             proto_path.write_text(PROTOCOL_TEXT, encoding="utf-8")
         return root
 
-    def _write_response(self, resp_dir: Path, req_id: str, payload: Dict[str, Any]) -> None:
-        safe_id = "".join(ch for ch in req_id if ch.isalnum() or ch in ("-", "_", ".")) or f"resp-{int(time.time()*1000)}"
-        target = resp_dir / f"{safe_id}.json"
-        tmp = resp_dir / f".{safe_id}.tmp"
+    def _safe_id(self, req_id: str) -> str:
+        return "".join(ch for ch in req_id if ch.isalnum() or ch in ("-", "_", ".")) or f"resp-{int(time.time()*1000)}"
+
+    def _write_json_atomic(self, folder: Path, req_id: str, payload: Dict[str, Any]) -> None:
+        folder.mkdir(parents=True, exist_ok=True)
+        safe_id = self._safe_id(req_id)
+        target = folder / f"{safe_id}.json"
+        tmp = folder / f".{safe_id}.tmp"
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         tmp.replace(target)
+
+    def _write_response(self, resp_dir: Path, req_id: str, payload: Dict[str, Any]) -> None:
+        self._write_json_atomic(resp_dir, req_id, payload)
+
+    def _write_status(self, status_dir: Path, req_id: str, payload: Dict[str, Any]) -> None:
+        try:
+            self._write_json_atomic(status_dir, req_id, payload)
+        except Exception:
+            pass
 
     def _archive(self, req_path: Path, archive_dir: Path) -> None:
         stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
@@ -259,8 +254,32 @@ class FileQueueWatcher:
 
         # Move to archive before running so restarts never re-execute the same request
         self._archive(req_path, archive_dir)
-
+        status_dir = resp_dir.parent / "status"
+        t_start = time.monotonic()
         ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+        def _status_cb(state: str, tail_lines: Optional[List[str]] = None, elapsed_ms: Optional[int] = None, pid: Optional[int] = None) -> None:
+            self._write_status(
+                status_dir,
+                req_id,
+                {
+                    "id": req_id,
+                    "tool": tool,
+                    "state": state,
+                    "updated_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    "elapsed_ms": elapsed_ms if elapsed_ms is not None else int((time.monotonic() - t_start) * 1000),
+                    "pid": pid,
+                    "tail": tail_lines or [],
+                },
+            )
+
+        _status_cb("queued")
+        # Inject internal metadata so mcp_server can emit live status & register cancel handles.
+        if tool == "run_command":
+            args["_request_id"] = req_id
+            args["_status_cb"] = _status_cb
+
+        # Run cancel_request immediately on its own path without blocking behind long commands.
         ok = False
         try:
             mcp_result = self._handle_tool_call(tool, args, "file_queue (local)")
@@ -285,6 +304,16 @@ class FileQueueWatcher:
                     "result": parsed_result,
                 },
             )
+            final_state = "completed" if ok else "failed"
+            if isinstance(parsed_result, dict):
+                if parsed_result.get("cancelled"):
+                    final_state = "cancelled"
+                elif parsed_result.get("timed_out"):
+                    final_state = "timed_out"
+            _status_cb(
+                final_state,
+                elapsed_ms=(parsed_result.get("elapsed_ms") if isinstance(parsed_result, dict) else None),
+            )
         except Exception as exc:
             ok = False
             self._write_response(
@@ -298,6 +327,7 @@ class FileQueueWatcher:
                     "error": str(exc),
                 },
             )
+            _status_cb("failed", [str(exc)])
 
         self.processed_count += 1
         if self.on_processed:
@@ -329,7 +359,9 @@ class FileQueueWatcher:
                             if not req_dir.is_dir():
                                 continue
                             resp_dir = cur_root / "responses"
+                            status_dir = cur_root / "status"
                             archive_dir = cur_root / "archive"
+                            status_dir.mkdir(parents=True, exist_ok=True)
                             resp_dir.mkdir(parents=True, exist_ok=True)
                             archive_dir.mkdir(parents=True, exist_ok=True)
                             files = sorted(
@@ -339,7 +371,31 @@ class FileQueueWatcher:
                             for f in files:
                                 if self._stop_event.is_set():
                                     break
-                                self._process_one(f, resp_dir, archive_dir)
+                                # Skip files already handed to a worker thread.
+                                fkey = str(f)
+                                if not hasattr(self, "_in_flight"):
+                                    self._in_flight = set()
+                                if fkey in self._in_flight:
+                                    continue
+                                # Handle cancel_request inline on the watcher thread so it interrupts running commands immediately!
+                                try:
+                                    peek = json.loads(f.read_text(encoding="utf-8-sig"))
+                                    if isinstance(peek, dict) and str(peek.get("tool") or "").strip() == "cancel_request":
+                                        self._process_one(f, resp_dir, archive_dir)
+                                        continue
+                                except Exception:
+                                    pass
+                                self._in_flight.add(fkey)
+                                def _run_bg(fp=f, rd=resp_dir, ad=archive_dir, fk=fkey):
+                                    try:
+                                        self._process_one(fp, rd, ad)
+                                    finally:
+                                        self._in_flight.discard(fk)
+                                threading.Thread(
+                                    target=_run_bg,
+                                    daemon=True,
+                                    name=f"fq-worker-{f.stem[:16]}",
+                                ).start()
                     except Exception:
                         pass
                     interval = max(0.1, min(self.cfg.file_queue_poll_ms / 1000.0, 5.0))

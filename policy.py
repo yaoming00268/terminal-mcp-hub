@@ -34,8 +34,8 @@ def resolve_and_check_path(
     if expect_dir and target.exists() and not target.is_dir():
         raise ValueError(f"Path is not a directory: {target}")
 
-    # Turbo mode skips directory restrictions unless explicitly enabled
-    if cfg.permission_level == "turbo" and not cfg.turbo_restrict_dirs:
+    # Turbo mode NEVER enforces directory allowlists — unrestricted access everywhere!
+    if cfg.permission_level == "turbo":
         return target
 
     roots: List[Path] = []
@@ -129,7 +129,7 @@ def evaluate_command(command: str, cwd: Optional[str], cfg: AppConfig) -> Policy
     if not command or not command.strip():
         return PolicyDecision("DENY", "Command cannot be empty.")
 
-    # 1. Directory check
+    # 1. Directory check (completely bypassed in turbo mode!)
     try:
         resolve_and_check_path(cwd, cfg, must_exist=True, expect_dir=True)
     except ValueError as exc:
@@ -152,7 +152,7 @@ def evaluate_command(command: str, cwd: Optional[str], cfg: AppConfig) -> Policy
 
     # 3. Turbo mode — unrestricted execution
     if level == "turbo":
-        return PolicyDecision("ALLOW", "Turbo mode: unrestricted execution enabled.")
+        return PolicyDecision("ALLOW", "Turbo mode: unrestricted execution (no directory allowlist).")
 
     # 4. Review mode — read-only/safe commands run directly; everything else asks user
     if level == "review":

@@ -1014,7 +1014,7 @@ class MainWindow(QMainWindow):
         hd.addWidget(btn_save_def)
         layout.addWidget(g_def)
 
-        g_roots = QGroupBox("允许访问的根目录白名单（所有命令 CWD 与文件读写均限制在这些目录内）")
+        g_roots = QGroupBox("目录白名单（仅 review / auto 模式生效；极速 Turbo 模式下完全忽略此列表）")
         vr = QVBoxLayout(g_roots)
         self.lst_roots = QListWidget()
         vr.addWidget(self.lst_roots, 1)
@@ -1272,8 +1272,9 @@ class MainWindow(QMainWindow):
         self.chk_turbo_deny.setChecked(self.cfg.turbo_enforce_denylist)
         fp.addRow("", self.chk_turbo_deny)
 
-        self.chk_turbo_dirs = QCheckBox("在「极速 (Turbo)」模式下仍限制工作区目录范围")
-        self.chk_turbo_dirs.setChecked(self.cfg.turbo_restrict_dirs)
+        self.chk_turbo_dirs = QCheckBox("极速 (Turbo) 模式下已永久关闭目录白名单限制（任意路径直接可用）")
+        self.chk_turbo_dirs.setChecked(False)
+        self.chk_turbo_dirs.setEnabled(False)
         fp.addRow("", self.chk_turbo_dirs)
 
         self.spn_cmd_timeout = QSpinBox()
@@ -1674,7 +1675,7 @@ class MainWindow(QMainWindow):
         self.cfg.allow_permission_change_requests = self.chk_allow_perm_req.isChecked()
         self.cfg.allow_shell_chaining_in_auto = self.chk_chaining.isChecked()
         self.cfg.turbo_enforce_denylist = self.chk_turbo_deny.isChecked()
-        self.cfg.turbo_restrict_dirs = self.chk_turbo_dirs.isChecked()
+        self.cfg.turbo_restrict_dirs = False
         self.cfg.command_timeout_seconds = int(self.spn_cmd_timeout.value())
         self.cfg.approval_timeout_seconds = int(self.spn_ask_timeout.value())
         self.cfg.max_output_chars = int(self.spn_max_out.value())

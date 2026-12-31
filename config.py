@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import json
+import os
 import secrets
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Dict, List
+from typing import Any, Dict, List
 
 APP_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = APP_DIR / "config.json"
@@ -37,6 +38,38 @@ PERMISSION_DESCRIPTIONS: Dict[str, str] = {
 
 def _default_workspace() -> str:
     return str(Path.cwd())
+
+
+def default_global_queue_dir() -> Path:
+    local_app = os.environ.get("LOCALAPPDATA", "").strip()
+    if local_app:
+        return Path(local_app) / "TerminalMcpHub" / "queue"
+    return Path.home() / ".terminal_hub"
+
+
+DEFAULT_ENV_PROFILES: Dict[str, Dict[str, Any]] = {
+    "msvc_x64": {
+        "description": "Auto-locate Visual Studio vcvars64.bat and load MSVC x64 + Windows SDK environment",
+        "setup_script": (
+            "$__vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\\Installer\\vswhere.exe'\n"
+            "if (Test-Path $__vswhere) {\n"
+            "  $__vs = & $__vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath\n"
+            "  if ($__vs) {\n"
+            "    $__vc = Join-Path $__vs 'VC\\Auxiliary\\Build\\vcvars64.bat'\n"
+            "    if (Test-Path $__vc) {\n"
+            "      cmd /c \"`\"$__vc`\" >nul && set\" | ForEach-Object {\n"
+            "        if ($_ -match '^([^=]+)=(.*)$') { [Environment]::SetEnvironmentVariable($matches[1], $matches[2], 'Process') }\n"
+            "      }\n"
+            "    }\n"
+            "  }\n"
+            "}\n"
+        ),
+    },
+    "cargo": {
+        "description": "Ensure Cargo bin directory is on PATH",
+        "setup_script": "$__cb = Join-Path $env:USERPROFILE '.cargo\\bin'; if ((Test-Path $__cb) -and ($env:PATH -notlike \"*$__cb*\")) { $env:PATH = \"$__cb;$env:PATH\" }\n",
+    },
+}
 
 
 DEFAULT_READONLY_PREFIXES: List[str] = [
@@ -173,11 +206,17 @@ class AppConfig:
     cloudflare_tunnel_token: str = ""
     manual_public_url: str = ""
 
-    # Local File Queue (for connected folders, zero network/tunnel)
+    # Local File Queue (decoupled global location by default — never pollutes project repos!)
     file_queue_enabled: bool = True
-    file_queue_auto_discover: bool = True
+    file_queue_auto_discover: bool = False
     file_queue_dir: str = ""
     file_queue_poll_ms: int = 300
+
+    # Environment profiles (reusable setup snippets for run_command / persistent sessions)
+    default_env_profile: str = ""
+    env_profiles: Dict[str, Dict[str, Any]] = field(
+        default_factory=lambda: json.loads(json.dumps(DEFAULT_ENV_PROFILES))
+    )
 
     # External MCP & Skill Hub
     external_mcp_auto_discover: bool = True
@@ -191,7 +230,7 @@ class AppConfig:
         raw = (self.file_queue_dir or "").strip()
         if raw:
             return Path(raw)
-        return Path(self.default_cwd or _default_workspace()) / ".terminal_hub"
+        return default_global_queue_dir()
 
     def save(self, path: Path = CONFIG_PATH) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -231,6 +270,10 @@ class AppConfig:
             merged["bearer_token"] = _generate_token()
         if not merged.get("pairing_pin"):
             merged["pairing_pin"] = _generate_pin()
+        # Turbo mode NEVER restricts directories regardless of legacy config flags.
+        merged["turbo_restrict_dirs"] = False
+        if not isinstance(merged.get("env_profiles"), dict):
+            merged["env_profiles"] = json.loads(json.dumps(DEFAULT_ENV_PROFILES))
         return cls(**merged)
 
     def rotate_bearer_token(self) -> str:
