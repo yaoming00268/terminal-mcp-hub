@@ -287,7 +287,8 @@ MCP_TOOLS: List[Dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "target_id": {"type": "string", "description": "Request ID to cancel."},
-                "reset_session": {"type": "string", "description": "Optional persistent session_id to terminate/reset."},
+                "reset_session": {"type": "string", "description": "Optional persistent PowerShell session_id to terminate/reset."},
+                "reset_external_mcp": {"type": "string", "description": "Optional persistent external MCP server name to restart/reset."},
             },
         },
     },
@@ -611,16 +612,20 @@ class McpServerRuntime:
         if tool_name == "cancel_request":
             target_id = str(args.get("target_id") or args.get("id") or "").strip()
             sess_id = str(args.get("reset_session") or "").strip()
+            ext_mcp = str(args.get("reset_external_mcp") or "").strip()
             cancelled = cancel_active_request(target_id) if target_id else False
             session_reset = reset_session(sess_id) if sess_id else False
+            ext_mcp_reset = ExternalMcpClient.close_server(ext_mcp) if ext_mcp else False
             payload = {
                 "ok": True,
                 "target_id": target_id or None,
                 "cancelled": cancelled,
                 "reset_session": sess_id or None,
                 "session_reset": session_reset,
+                "reset_external_mcp": ext_mcp or None,
+                "external_mcp_reset": ext_mcp_reset,
             }
-            self._record_audit(AuditEvent(ts, client_label, tool_name, "", target_id or sess_id, "ALLOW", f"cancelled={cancelled} session_reset={session_reset}", 0, 0))
+            self._record_audit(AuditEvent(ts, client_label, tool_name, "", target_id or sess_id or ext_mcp, "ALLOW", f"cancelled={cancelled} session_reset={session_reset} ext_mcp_reset={ext_mcp_reset}", 0, 0))
             return {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, indent=2)}], "isError": False}
 
         if tool_name == "get_policy_status":
@@ -1347,6 +1352,7 @@ class McpServerRuntime:
         self._uvicorn_server = None
         self._thread = None
         self.running = False
+        ExternalMcpClient.close_all()
 
     def local_base_url(self) -> str:
         scheme = "https" if self.cfg.use_local_tls else "http"
