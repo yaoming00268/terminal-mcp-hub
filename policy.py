@@ -24,10 +24,11 @@ def resolve_and_check_path(
     must_exist: bool = True,
     expect_dir: bool = False,
 ) -> Path:
-    base = raw_path.strip() if raw_path and raw_path.strip() else cfg.default_cwd
-    if not base:
-        raise ValueError("Path cannot be empty.")
-    target = Path(base).expanduser().resolve()
+    if raw_path and raw_path.strip():
+        base = raw_path.strip()
+        target = Path(base).expanduser().resolve()
+    else:
+        target = cfg.effective_default_cwd()
 
     if must_exist and not target.exists():
         raise ValueError(f"Path does not exist: {target}")

@@ -14,8 +14,9 @@
 
 Cloud MCP connectors require public HTTPS tunnels that are frequently rate-limited or flaky. **Terminal MCP Hub** focuses on **reliable local execution**:
 
-- **Offline Local File Queue** — Drop JSON requests into `<workspace>/.terminal_hub/requests/` and read atomic responses from `responses/` (zero network, zero tunnel, ~300ms latency). Works directly with desktop AI apps that mount a local folder (such as Gemini Desktop).
-- **Silent Headless CLI (`cli.py`)** — No GUI / no PySide6 required. `stdio` and `watch` run on Python stdlib alone.
+- **Offline Local File Queue (Zero Extra Folder)** — Drop JSON requests directly into `<current_connected_folder>/.terminal_hub/requests/` and read atomic responses from `responses/` (zero network, zero tunnel, ~100–350ms latency). Terminal MCP Hub auto-discovers every Gemini Desktop connected folder, auto-drops `.terminal_hub/.gitignore` (`*`), and infers `cwd` automatically — no need to mount a separate `.terminal_hub` folder.
+- **Google Drive-Hop Multimodal Vision Staging** — Built-in `stage_image_for_drive_hop` and `cleanup_staged_images` tools stage screenshots from anywhere on the host (e.g. `%TEMP%` or `sandbox-mcp`) or stitch contact sheets directly into `<connected_folder>/.terminal_hub/vision/` for seamless `client:upload_to_drive` -> `drive:download_file_content` -> sandbox `view_file` inspection.
+- **Folder-Independent Silent CLI (`cli.py`)** — Works from any working directory with full 15-tool parity (`stdio`, `watch`, `exec`, `stage-image`, `install-mcp`, `doctor`). No PySide6 required.
 - **Agent-style Permission Modes**
   - **`review` (Request Review)** — Safe read-only commands run immediately; writes, chaining, or unknown commands ask for approval.
   - **`auto` (Auto)** — Risk-based execution: trusted dev/build commands run automatically; sensitive actions ask for approval.
@@ -38,8 +39,12 @@ On Windows, double-click `启动 Terminal MCP Hub.bat`.
 ### 2. Silent Headless CLI (no GUI)
 
 ```bash
-python cli.py stdio --mode auto --cwd /path/to/workspace          # Direct stdio MCP (stdlib only)
-python cli.py watch --queue-dir /path/to/workspace/.terminal_hub  # Offline file queue watcher
+python cli.py stdio --mode turbo                                  # Direct stdio MCP (stdlib only, 15 tools)
+python cli.py watch --quiet                                       # Auto-discovers all Gemini Desktop folders
+python cli.py exec "git status"                                   # Direct host command (no queue folder needed)
+python cli.py stage-image shot1.png shot2.png                     # Stage/stitch images for Drive-Hop vision
+python cli.py install-mcp --target antigravity                    # Register terminal-mcp-hub in MCP config
+python cli.py doctor                                              # Environment & Gemini Desktop diagnostics
 python cli.py bridge                                              # Bridge stdio to running GUI
 python cli.py status                                              # Redacted status summary
 python cli.py set-mode review                                     # Persist permission mode
@@ -58,7 +63,10 @@ Copy `skills/terminal-mcp-hub/` into your agent's skills directory, or paste its
 
 | Tool | Description |
 | --- | --- |
-| `run_command` | Execute PowerShell/shell command (`review` / `auto` / `turbo`; optional `run_as_admin: true`) |
+| `run_command` | Execute PowerShell/shell command (`command`/`script`/`args`/`base64`/`env_profile`/`session_id`/`run_as_admin`) |
+| `cancel_request` | Cancel a running command tree or reset a persistent PowerShell/MCP session |
+| `stage_image_for_drive_hop` | Stage host image(s) or build a contact sheet into `<connected_folder>/.terminal_hub/vision/` for Drive-Hop vision |
+| `cleanup_staged_images` | Clean up temporary staged images under `.terminal_hub/vision/` |
 | `list_directory` | List files inside an allowed directory |
 | `read_file` | Read UTF-8 text files inside an allowed directory |
 | `write_file` | Write or append UTF-8 text inside an allowed directory |

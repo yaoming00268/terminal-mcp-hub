@@ -686,30 +686,35 @@ class MainWindow(QMainWindow):
 
     def _build_gemini_skill_fields(self) -> tuple[str, str, str]:
         qdir = str(self.cfg.effective_queue_dir()).rstrip("\\")
-        cwd = self.cfg.default_cwd
         name = "terminal-mcp-hub"
         desc = (
-            "Use when the built-in sandbox cannot access real host paths or tools, when running Windows PowerShell "
-            "or Administrator (UAC) commands, when switching permission mode (review/auto/turbo), or when invoking "
-            "enabled external MCP servers and Agent skills via the local Terminal MCP Hub offline file queue."
+            "Run host Windows PowerShell commands, scripts, builds, git/network tools, Administrator (UAC) tasks, "
+            "external MCP servers/skills, and Google Drive-Hop image staging via Terminal MCP Hub directly inside "
+            "the current connected folder — no extra .terminal_hub folder needed."
         )
         instructions = (
-            f"Use the local offline Terminal MCP Hub file queue at `{qdir}` (zero network, governed by the host GUI).\n\n"
+            f"Use **Terminal MCP Hub** via its local offline file queue (zero tunnel, zero network, governed by host).\n\n"
+            f"## Queue Directory (Zero Extra Folder Needed!)\n"
+            f"- **Primary (Preferred)**: Use `<current_connected_folder>\\.terminal_hub` directly inside whatever project folder is already connected to this chat. Do **NOT** ask the user to connect a separate `.terminal_hub` folder!\n"
+            f"  - Terminal MCP Hub auto-discovers every Gemini Desktop connected folder, drops `.terminal_hub/.gitignore` (`*`) automatically, and defaults `cwd` to `<current_connected_folder>` when omitted.\n"
+            f"- **Fallback**: Only use `{qdir}` if it is already connected and no project folder is connected.\n\n"
             f"## Protocol\n"
-            f"1. Write a unique UTF-8 JSON file to `{qdir}\\requests\\<unique_id>.json`:\n"
+            f"1. Write a unique UTF-8 JSON file to `<queue_dir>\\requests\\<unique_id>.json` using `write_to_file`:\n"
             f"   {{\"id\": \"req-<unique_id>\", \"tool\": \"<tool_name>\", \"arguments\": {{...}}}}\n"
-            f"2. Wait briefly and read `{qdir}\\responses\\<unique_id>.json` (`ok`, `result` or `error`).\n"
+            f"2. In the next tool call, read `<queue_dir>\\responses\\<unique_id>.json` (`ok`, `result` or `error`) directly via `view_file` — do NOT run remote/sandbox `sleep` commands (fast commands finish in ~100-350ms and remote `sleep` triggers an unnecessary network approval prompt). For long builds, check `<queue_dir>\\status\\<unique_id>.json`.\n"
             f"3. Always use a new unique `id` per request. Processed requests move to `archive/` automatically.\n\n"
             f"## Available Tools\n"
-            f"- `run_command`: `{{\"command\": \"<PowerShell>\", \"cwd\": \"{cwd}\", \"timeout_seconds\": 120, \"run_as_admin\": false}}`\n"
-            f"  Set `run_as_admin: true` when Administrator privileges are required (Windows UAC).\n"
+            f"- `run_command`: Supports `command` (single-line), `script` (multi-line `.ps1`, zero quoting pain), `args` (argv list), `encoding: \"base64\"`, `env_profile` (`msvc_x64`/`cargo`), `session_id` (persistent shell), `cwd` (optional; defaults to current workspace, unrestricted in turbo mode), `timeout_seconds`, and `run_as_admin: true` (Windows UAC).\n"
+            f"- `cancel_request`: `{{\"target_id\": \"<req_id>\", \"reset_session\": \"<sid>\"}}` to abort a running command.\n"
+            f"- `stage_image_for_drive_hop`: Stage any host image(s) (e.g. from `%TEMP%` or `sandbox-mcp`) onto disk in `<current_connected_folder>\\.terminal_hub\\vision\\` (auto-builds a contact sheet when multiple images are passed) so `client:upload_to_drive` -> `drive:download_file_content` -> sandbox `view_file` can inspect them with real multimodal vision.\n"
+            f"- `cleanup_staged_images`: Delete temporary staged images under `.terminal_hub\\vision\\`.\n"
             f"- `list_directory` / `read_file` / `write_file` / `get_environment` / `get_policy_status`\n"
-            f"- `request_permission_change`: `{{\"target_mode\": \"review|auto|turbo\", \"reason\": \"<why>\"}}` (user confirms in GUI).\n"
-            f"- `list_external_mcps` / `list_external_mcp_tools` / `call_external_mcp_tool` (all discovered MCPs enabled by default).\n"
-            f"- `list_external_skills` / `read_external_skill` (load installed `SKILL.md` skills on demand).\n\n"
+            f"- `request_permission_change`: `{{\"target_mode\": \"review|auto|turbo\", \"reason\": \"<why>\"}}`.\n"
+            f"- `list_external_mcps` / `list_external_mcp_tools` / `call_external_mcp_tool` (e.g. `sandbox-mcp`, `gemini-web-mcp`).\n"
+            f"- `list_external_skills` / `read_external_skill`.\n\n"
             f"## Guardrails\n"
             f"- If a response returns `blocked: true` or user denies, do not bypass; report the reason and ask the user.\n"
-            f"- If responses do not appear, ask the user to verify Terminal MCP Hub is listening on `{qdir}`."
+            f"- If responses do not appear after ~3s, ask the user to confirm Terminal MCP Hub (`main.py` or `cli.py watch`) is running."
         )
         return name, desc, instructions
 
@@ -1558,7 +1563,7 @@ class MainWindow(QMainWindow):
 
     def _test_policy(self) -> None:
         cmd = self.txt_test_cmd.text().strip()
-        cwd = self.txt_test_cwd.text().strip() or self.cfg.default_cwd
+        cwd = self.txt_test_cwd.text().strip() or str(self.cfg.effective_default_cwd())
         dec = evaluate_command(cmd, cwd, self.cfg)
         col = DECISION_COLORS.get(dec.action, "#fbbf24")
         extra = f" | 匹配规则：{dec.matched_rule}" if dec.matched_rule else ""

@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 APP_DIR = Path(__file__).resolve().parent
+APP_VERSION = "2.2.0"
 CONFIG_PATH = APP_DIR / "config.json"
 AUDIT_LOG_PATH = APP_DIR / "audit.log"
 CERT_PATH = APP_DIR / "certs" / "local_cert.pem"
@@ -206,9 +207,10 @@ class AppConfig:
     cloudflare_tunnel_token: str = ""
     manual_public_url: str = ""
 
-    # Local File Queue (decoupled global location by default — never pollutes project repos!)
+    # Local File Queue (auto-discovers any Gemini Desktop connected folder + global fallback)
     file_queue_enabled: bool = True
-    file_queue_auto_discover: bool = False
+    file_queue_auto_discover: bool = True
+    auto_gitignore_queue: bool = True
     file_queue_dir: str = ""
     file_queue_poll_ms: int = 300
 
@@ -231,6 +233,20 @@ class AppConfig:
         if raw:
             return Path(raw)
         return default_global_queue_dir()
+
+    def effective_default_cwd(self) -> Path:
+        raw = (self.default_cwd or "").strip()
+        if raw:
+            p = Path(raw).expanduser()
+            if p.is_dir():
+                return p.resolve()
+        for root in self.allowed_roots:
+            r_clean = (root or "").strip()
+            if r_clean:
+                rp = Path(r_clean).expanduser()
+                if rp.is_dir():
+                    return rp.resolve()
+        return Path.home().resolve()
 
     def save(self, path: Path = CONFIG_PATH) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)

@@ -3,148 +3,44 @@
 Silent headless CLI (no GUI / no PySide6 required) for Terminal MCP Hub.
 
 Subcommands:
-  serve       Run headless Streamable HTTP + OAuth 2.1 MCP server (optionally with file queue)
-  stdio       Run direct stdio MCP server (zero Qt, zero network)
-  bridge      Forward stdio MCP to a running Terminal MCP Hub HTTP/GUI server
-  watch       Run headless Local File Queue watcher only
-  status      Print current configuration summary (secrets redacted)
-  set-mode    Switch permission mode: review | auto | turbo
-  policy-test Evaluate a command against current policy rules
+  stdio        Run direct stdio MCP server (zero Qt, zero network, full tool parity)
+  serve        Run headless Streamable HTTP + OAuth 2.1 MCP server (optionally with file queue)
+  bridge       Forward stdio MCP to a running Terminal MCP Hub HTTP/GUI server
+  watch        Run headless Local File Queue watcher (auto-discovers all Gemini Desktop folders)
+  exec         Execute a host PowerShell command/script directly (no extra folder or GUI required)
+  stage-image  Stage local image(s) / build contact sheet for Google Drive-Hop multimodal vision
+  install-mcp  Register terminal-mcp-hub in Antigravity / Gemini CLI / Claude / Cursor MCP config
+  doctor       Diagnose environment, Gemini Desktop folders, Drive-Hop vision, and MCP readiness
+  status       Print current configuration summary (secrets redacted)
+  set-mode     Switch permission mode: review | auto | turbo
+  policy-test  Evaluate a command against current policy rules
+  mcps         Discover/enable/disable/list-tools/call external MCP servers
+  skills       Discover/read external Agent skills
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
+import shutil
 import signal
 import sys
 import time
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from config import CONFIG_PATH, PERMISSION_LEVELS, AppConfig
-from executor import get_environment, list_directory, read_text_file, run_powershell, write_text_file
-from policy import evaluate_command, evaluate_write_file, resolve_and_check_path
+# Ensure module imports succeed regardless of caller's current working directory
+_APP_DIR = Path(__file__).resolve().parent
+if str(_APP_DIR) not in sys.path:
+    sys.path.insert(0, str(_APP_DIR))
 
-SERVER_NAME = "terminal-mcp-hub-cli"
-SERVER_VERSION = "2.0.0"
+from config import APP_VERSION, CONFIG_PATH, PERMISSION_LEVELS, AppConfig
+from policy import evaluate_command
+from tools_core import MCP_TOOLS, dispatch_headless_tool
 
-CLI_TOOLS = [
-    {
-        "name": "run_command",
-        "description": "Execute a non-interactive shell command governed by review/auto/turbo permission mode.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "command": {"type": "string"},
-                "cwd": {"type": "string"},
-                "timeout_seconds": {"type": "integer"},
-                "run_as_admin": {"type": "boolean", "default": False},
-            },
-            "required": ["command"],
-        },
-    },
-    {
-        "name": "list_directory",
-        "description": "List files and folders inside an allowed directory.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "path": {"type": "string"},
-                "max_entries": {"type": "integer", "default": 200},
-            },
-        },
-    },
-    {
-        "name": "read_file",
-        "description": "Read a UTF-8 text file inside an allowed directory.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "path": {"type": "string"},
-                "start_line": {"type": "integer", "default": 1},
-                "end_line": {"type": "integer", "default": 400},
-            },
-            "required": ["path"],
-        },
-    },
-    {
-        "name": "write_file",
-        "description": "Write or append UTF-8 text inside an allowed directory (subject to permission mode).",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "path": {"type": "string"},
-                "content": {"type": "string"},
-                "append": {"type": "boolean", "default": False},
-            },
-            "required": ["path", "content"],
-        },
-    },
-    {
-        "name": "get_environment",
-        "description": "Inspect host environment paths, permission mode, and available CLI tools.",
-        "inputSchema": {"type": "object", "properties": {}},
-    },
-    {
-        "name": "get_policy_status",
-        "description": "Return current permission mode and allowed workspace directories (no secrets).",
-        "inputSchema": {"type": "object", "properties": {}},
-    },
-    {
-        "name": "request_permission_change",
-        "description": "Request switching permission mode (review/auto/turbo). Denied silently in non-interactive CLI mode.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "target_mode": {"type": "string", "enum": list(PERMISSION_LEVELS)},
-                "reason": {"type": "string"},
-            },
-            "required": ["target_mode", "reason"],
-        },
-    },
-    {
-        "name": "list_external_mcps",
-        "description": "List external MCP servers discovered from Antigravity/Gemini CLI/Claude/Cursor/custom paths (secrets redacted).",
-        "inputSchema": {"type": "object", "properties": {}},
-    },
-    {
-        "name": "list_external_mcp_tools",
-        "description": "Query tools/list from an enabled external MCP server.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {"server": {"type": "string"}},
-            "required": ["server"],
-        },
-    },
-    {
-        "name": "call_external_mcp_tool",
-        "description": "Call a tool on an enabled external MCP server.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "server": {"type": "string"},
-                "tool": {"type": "string"},
-                "arguments": {"type": "object", "default": {}},
-            },
-            "required": ["server", "tool"],
-        },
-    },
-    {
-        "name": "list_external_skills",
-        "description": "List external Agent skills (SKILL.md) discovered from Antigravity/Gemini/Claude/custom folders.",
-        "inputSchema": {"type": "object", "properties": {}},
-    },
-    {
-        "name": "read_external_skill",
-        "description": "Read the full SKILL.md content and helper file list for an enabled external skill.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {"name": {"type": "string"}},
-            "required": ["name"],
-        },
-    },
-]
+SERVER_NAME = "terminal-mcp-hub"
+SERVER_VERSION = APP_VERSION
 
 
 def _load_cfg(args: argparse.Namespace) -> AppConfig:
@@ -161,142 +57,8 @@ def _load_cfg(args: argparse.Namespace) -> AppConfig:
     return cfg
 
 
-def _json_result(payload: Any, is_error: bool = False) -> Dict[str, Any]:
-    return {
-        "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, indent=2)}],
-        "isError": is_error,
-    }
-
-
 def _headless_tool_call(name: str, args: Dict[str, Any], cfg: AppConfig) -> Dict[str, Any]:
-    if name == "get_policy_status":
-        return _json_result(
-            {
-                "permission_mode": cfg.permission_level,
-                "default_cwd": cfg.default_cwd,
-                "allowed_roots": list(cfg.allowed_roots),
-                "turbo_enforce_denylist": cfg.turbo_enforce_denylist,
-                "turbo_restrict_dirs": cfg.turbo_restrict_dirs,
-            }
-        )
-    if name == "get_environment":
-        return _json_result(get_environment(cfg))
-    if name == "list_external_mcps":
-        from mcp_registry import discover_external_mcps
-
-        servers = discover_external_mcps(cfg.external_mcp_paths, cfg.external_mcp_auto_discover)
-        disabled = set(cfg.disabled_external_mcps)
-        return _json_result({"servers": [s.to_public_dict(s.name not in disabled) for s in servers]})
-    if name == "list_external_mcp_tools":
-        from mcp_registry import ExternalMcpClient, discover_external_mcps
-
-        srv_name = str(args.get("server", "")).strip()
-        servers = discover_external_mcps(cfg.external_mcp_paths, cfg.external_mcp_auto_discover)
-        target_srv = next((s for s in servers if s.name == srv_name), None)
-        if not target_srv:
-            return _json_result({"error": f"External MCP not found: {srv_name}"}, is_error=True)
-        if srv_name in cfg.disabled_external_mcps:
-            return _json_result({"blocked": True, "reason": f"External MCP '{srv_name}' is disabled. Enable via `terminal-mcp-cli mcps enable {srv_name}` or GUI."}, is_error=True)
-        try:
-            return _json_result({"server": srv_name, "tools": ExternalMcpClient.list_tools(target_srv)})
-        except Exception as exc:
-            return _json_result({"error": str(exc)}, is_error=True)
-    if name == "call_external_mcp_tool":
-        from mcp_registry import ExternalMcpClient, discover_external_mcps
-
-        srv_name = str(args.get("server", "")).strip()
-        ext_tool = str(args.get("tool", "")).strip()
-        ext_args = args.get("arguments") or {}
-        servers = discover_external_mcps(cfg.external_mcp_paths, cfg.external_mcp_auto_discover)
-        target_srv = next((s for s in servers if s.name == srv_name), None)
-        if not target_srv:
-            return _json_result({"error": f"External MCP not found: {srv_name}"}, is_error=True)
-        if srv_name in cfg.disabled_external_mcps:
-            return _json_result({"blocked": True, "reason": f"External MCP '{srv_name}' is disabled. Enable via `terminal-mcp-cli mcps enable {srv_name}` or GUI."}, is_error=True)
-        if cfg.permission_level == "review":
-            return _json_result({"blocked": True, "reason": "Review mode in headless CLI blocks external MCP calls. Switch mode to auto/turbo or use the desktop GUI."}, is_error=True)
-        try:
-            res = ExternalMcpClient.call_tool(target_srv, ext_tool, ext_args)
-            return _json_result({"server": srv_name, "tool": ext_tool, "result": res}, is_error=bool(res.get("isError")))
-        except Exception as exc:
-            return _json_result({"error": str(exc)}, is_error=True)
-    if name == "list_external_skills":
-        from skill_registry import discover_external_skills
-
-        skills = discover_external_skills(cfg.external_skill_dirs, cfg.external_skill_auto_discover)
-        disabled = set(cfg.disabled_external_skills)
-        return _json_result({"skills": [sk.to_public_dict(sk.name not in disabled) for sk in skills]})
-    if name == "read_external_skill":
-        from skill_registry import discover_external_skills, read_skill_content
-
-        sk_name = str(args.get("name", "")).strip()
-        skills = discover_external_skills(cfg.external_skill_dirs, cfg.external_skill_auto_discover)
-        target_sk = next((sk for sk in skills if sk.name.lower() == sk_name.lower()), None)
-        if not target_sk:
-            return _json_result({"error": f"External skill not found: {sk_name}"}, is_error=True)
-        if target_sk.name in cfg.disabled_external_skills:
-            return _json_result({"blocked": True, "reason": f"External skill '{target_sk.name}' is disabled."}, is_error=True)
-        return _json_result(read_skill_content(target_sk, max_chars=cfg.max_output_chars))
-    if name == "request_permission_change":
-        target = str(args.get("target_mode", "")).strip().lower()
-        return _json_result(
-            {
-                "approved": False,
-                "current_mode": cfg.permission_level,
-                "requested_mode": target,
-                "reason": (
-                    "Headless CLI mode does not allow silent mode elevation. "
-                    f"Run `terminal-mcp-cli set-mode {target}` or use the desktop GUI."
-                ),
-            },
-            is_error=True,
-        )
-    if name == "list_directory":
-        try:
-            return _json_result(list_directory(args.get("path"), cfg, int(args.get("max_entries", 200))))
-        except Exception as exc:
-            return _json_result({"error": str(exc)}, is_error=True)
-    if name == "read_file":
-        try:
-            return _json_result(
-                read_text_file(str(args.get("path", "")), cfg, int(args.get("start_line", 1)), int(args.get("end_line", 400)))
-            )
-        except Exception as exc:
-            return _json_result({"error": str(exc)}, is_error=True)
-    if name == "write_file":
-        decision, resolved = evaluate_write_file(str(args.get("path", "")), cfg)
-        if decision.action != "ALLOW" or resolved is None:
-            return _json_result({"blocked": True, "action": decision.action, "reason": decision.reason}, is_error=True)
-        return _json_result(write_text_file(resolved, str(args.get("content", "")), bool(args.get("append", False))))
-    if name == "run_command":
-        if bool(args.get("run_as_admin", False)):
-            return _json_result(
-                {
-                    "blocked": True,
-                    "reason": "Administrator (UAC) elevation requires interactive approval in the desktop GUI.",
-                },
-                is_error=True,
-            )
-        cmd = str(args.get("command", ""))
-        cwd_raw = args.get("cwd") or cfg.default_cwd
-        decision = evaluate_command(cmd, cwd_raw, cfg)
-        if decision.action != "ALLOW":
-            return _json_result(
-                {
-                    "blocked": True,
-                    "action": decision.action,
-                    "reason": (
-                        f"{decision.reason} (Headless CLI cannot display popup; "
-                        "switch mode via `terminal-mcp-cli set-mode` or run the desktop GUI.)"
-                    ),
-                },
-                is_error=True,
-            )
-        cwd_path = resolve_and_check_path(cwd_raw, cfg, must_exist=True, expect_dir=True)
-        res = run_powershell(cmd, cwd_path, cfg, timeout_seconds=args.get("timeout_seconds"))
-        return _json_result(res, is_error=res["exit_code"] != 0)
-
-    raise KeyError(f"Unknown tool: {name}")
+    return dispatch_headless_tool(name, args, cfg)
 
 
 def _cmd_stdio(args: argparse.Namespace) -> int:
@@ -319,11 +81,22 @@ def _cmd_stdio(args: argparse.Namespace) -> int:
         except json.JSONDecodeError as exc:
             _emit({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(exc)}})
             continue
+        if not isinstance(req, dict):
+            _emit({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}})
+            continue
         req_id = req.get("id")
         if req_id is None:
+            # Notifications (e.g. notifications/initialized) expect no response
             continue
         method = req.get("method", "")
-        params = req.get("params") or {}
+        raw_params = req.get("params")
+        if raw_params is None:
+            params: Dict[str, Any] = {}
+        elif isinstance(raw_params, dict):
+            params = raw_params
+        else:
+            _emit({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": "Invalid params: expected JSON object."}})
+            continue
         try:
             if method == "initialize":
                 _emit(
@@ -332,7 +105,7 @@ def _cmd_stdio(args: argparse.Namespace) -> int:
                         "id": req_id,
                         "result": {
                             "protocolVersion": params.get("protocolVersion") or "2025-03-26",
-                            "capabilities": {"tools": {}},
+                            "capabilities": {"tools": {"listChanged": False}},
                             "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
                         },
                     }
@@ -340,12 +113,22 @@ def _cmd_stdio(args: argparse.Namespace) -> int:
             elif method == "ping":
                 _emit({"jsonrpc": "2.0", "id": req_id, "result": {}})
             elif method == "tools/list":
-                _emit({"jsonrpc": "2.0", "id": req_id, "result": {"tools": CLI_TOOLS}})
+                _emit({"jsonrpc": "2.0", "id": req_id, "result": {"tools": MCP_TOOLS}})
             elif method == "tools/call":
-                res = _headless_tool_call(str(params.get("name", "")), params.get("arguments") or {}, cfg)
+                raw_args = params.get("arguments")
+                if raw_args is not None and not isinstance(raw_args, dict):
+                    _emit({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": "Invalid params: 'arguments' must be a JSON object."}})
+                    continue
+                res = _headless_tool_call(str(params.get("name", "")), raw_args or {}, cfg)
                 _emit({"jsonrpc": "2.0", "id": req_id, "result": res})
+            elif method == "resources/list":
+                _emit({"jsonrpc": "2.0", "id": req_id, "result": {"resources": []}})
+            elif method == "prompts/list":
+                _emit({"jsonrpc": "2.0", "id": req_id, "result": {"prompts": []}})
             else:
                 _emit({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}})
+        except ValueError as exc:
+            _emit({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": str(exc)}})
         except Exception as exc:
             _emit({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": str(exc)}})
     return 0
@@ -368,6 +151,9 @@ def _cmd_watch(args: argparse.Namespace) -> int:
         on_processed=None if args.quiet else lambda desc, ok: print(f"[file-queue] processed {desc} ok={ok}", flush=True),
     )
     watcher.start()
+    if not args.quiet:
+        roots = [str(p) for p in watcher.active_queue_roots()]
+        print(f"[file-queue] auto_discover={cfg.file_queue_auto_discover} roots={len(roots)}", flush=True)
     stop = False
 
     def _sig(*_a):
@@ -402,9 +188,9 @@ def _cmd_serve(args: argparse.Namespace) -> int:
 
     runtime.start()
     if not args.quiet:
-        print(f"[terminal-mcp-hub-cli] HTTP MCP: {runtime.local_base_url()}/mcp (mode={cfg.permission_level})", flush=True)
+        print(f"[terminal-mcp-hub] HTTP MCP: {runtime.local_base_url()}/mcp (mode={cfg.permission_level})", flush=True)
         if watcher:
-            print(f"[terminal-mcp-hub-cli] File Queue: {watcher.queue_root()}", flush=True)
+            print(f"[terminal-mcp-hub] File Queue: {watcher.queue_root()} (auto_discover={cfg.file_queue_auto_discover})", flush=True)
 
     stop = False
 
@@ -424,20 +210,198 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_exec(args: argparse.Namespace) -> int:
+    cfg = _load_cfg(args)
+    tool_args: Dict[str, Any] = {
+        "encoding": args.encoding,
+    }
+    if args.command:
+        tool_args["command"] = args.command
+    if args.script_file:
+        sf = Path(args.script_file).expanduser()
+        if not sf.is_file():
+            err_msg = f"Script file not found: {sf}"
+            if args.json_output:
+                print(json.dumps({"error": err_msg}, ensure_ascii=False))
+            else:
+                print(err_msg, file=sys.stderr)
+            return 1
+        tool_args["script"] = sf.read_text(encoding="utf-8-sig")
+    elif args.script:
+        tool_args["script"] = args.script
+    if args.argv:
+        argv_tokens = list(args.argv)
+        if argv_tokens and argv_tokens[0] == "--":
+            argv_tokens = argv_tokens[1:]
+        tool_args["args"] = argv_tokens
+    if args.cwd:
+        tool_args["cwd"] = args.cwd
+    else:
+        cur_cwd = str(Path.cwd())
+        tool_args["cwd"] = cur_cwd
+        if cur_cwd not in cfg.allowed_roots:
+            cfg.allowed_roots.append(cur_cwd)
+    if args.timeout:
+        tool_args["timeout_seconds"] = args.timeout
+    if args.env_profile:
+        tool_args["env_profile"] = args.env_profile
+
+    res = _headless_tool_call("run_command", tool_args, cfg)
+    text = res["content"][0]["text"]
+    if args.json_output:
+        print(text)
+    else:
+        data = json.loads(text)
+        if data.get("stdout"):
+            print(data["stdout"])
+        if data.get("stderr"):
+            print(data["stderr"], file=sys.stderr)
+        if data.get("error") or data.get("reason"):
+            print(data.get("error") or data.get("reason"), file=sys.stderr)
+    return 1 if res.get("isError") else 0
+
+
+def _cmd_stage_image(args: argparse.Namespace) -> int:
+    cfg = _load_cfg(args)
+    tool_args: Dict[str, Any] = {
+        "source_paths": list(args.images),
+        "max_width": args.max_width,
+        "columns": args.columns,
+        "cleanup_previous": args.cleanup_previous,
+    }
+    if args.dest:
+        tool_args["dest_dir"] = args.dest
+    if args.output_name:
+        tool_args["output_name"] = args.output_name
+    if args.contact_sheet:
+        tool_args["contact_sheet"] = True
+    elif args.no_contact_sheet:
+        tool_args["contact_sheet"] = False
+    res = _headless_tool_call("stage_image_for_drive_hop", tool_args, cfg)
+    print(res["content"][0]["text"])
+    return 1 if res.get("isError") else 0
+
+
+def _resolve_mcp_config_target(target: str) -> Path:
+    home = Path.home()
+    t = target.strip().lower()
+    if t == "antigravity":
+        return home / ".gemini" / "config" / "mcp_config.json"
+    if t == "gemini-cli":
+        return home / ".gemini" / "settings.json"
+    if t == "cursor":
+        return home / ".cursor" / "mcp.json"
+    if t == "claude":
+        appdata = os.environ.get("APPDATA", "")
+        if appdata:
+            return Path(appdata) / "Claude" / "claude_desktop_config.json"
+        return home / ".config" / "Claude" / "claude_desktop_config.json"
+    return Path(target).expanduser().resolve()
+
+
+def _cmd_install_mcp(args: argparse.Namespace) -> int:
+    target_path = _resolve_mcp_config_target(args.target)
+    py_exe = args.python or sys.executable
+    cli_py = str(_APP_DIR / "cli.py")
+    server_name = args.name or SERVER_NAME
+
+    entry: Dict[str, Any] = {
+        "command": py_exe,
+        "args": [cli_py, "stdio"],
+        "env": {
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONUTF8": "1",
+        },
+    }
+    if args.mode:
+        entry["args"].extend(["--mode", args.mode])
+
+    data: Dict[str, Any] = {}
+    if target_path.is_file():
+        data = json.loads(target_path.read_text(encoding="utf-8-sig"))
+    if not isinstance(data, dict):
+        raise ValueError(f"Target MCP config is not a JSON object: {target_path}")
+    servers = data.setdefault("mcpServers", {})
+    if not isinstance(servers, dict):
+        raise ValueError(f"mcpServers in {target_path} is not a JSON object")
+    servers[server_name] = entry
+
+    if not args.dry_run:
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target_path.with_suffix(target_path.suffix + ".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(target_path)
+
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "dry_run": bool(args.dry_run),
+                "config_path": str(target_path),
+                "server_name": server_name,
+                "entry": entry,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+    return 0
+
+
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    from file_queue import FileQueueWatcher, discover_gemini_mounted_folders
+
+    cfg = _load_cfg(args)
+    watcher = FileQueueWatcher(cfg=cfg, handle_tool_call=lambda n, a, c: _headless_tool_call(n, a, cfg))
+    mounted = discover_gemini_mounted_folders()
+    pillow_ok = True
+    try:
+        import PIL  # noqa: F401
+    except ImportError:
+        pillow_ok = False
+
+    report = {
+        "version": SERVER_VERSION,
+        "python": sys.executable,
+        "app_dir": str(_APP_DIR),
+        "permission_mode": cfg.permission_level,
+        "effective_default_cwd": str(cfg.effective_default_cwd()),
+        "default_cwd_exists": Path(cfg.default_cwd).is_dir() if cfg.default_cwd else False,
+        "file_queue_enabled": cfg.file_queue_enabled,
+        "file_queue_auto_discover": cfg.file_queue_auto_discover,
+        "auto_gitignore_queue": cfg.auto_gitignore_queue,
+        "primary_queue_dir": str(cfg.effective_queue_dir()),
+        "active_queue_roots": [str(p) for p in watcher.active_queue_roots()],
+        "gemini_desktop_mounted_folders": [str(p) for p in mounted],
+        "pillow_available": pillow_ok,
+        "gdrive_cli_installed": bool(shutil.which("gdrive")),
+        "tool_count": len(MCP_TOOLS),
+        "tools": [t["name"] for t in MCP_TOOLS],
+    }
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 0
+
+
 def _cmd_status(args: argparse.Namespace) -> int:
+    from file_queue import discover_gemini_mounted_folders
+
     cfg = _load_cfg(args)
     print(
         json.dumps(
             {
+                "version": SERVER_VERSION,
                 "config_path": str(Path(args.config) if args.config else CONFIG_PATH),
                 "permission_mode": cfg.permission_level,
                 "host": cfg.host,
                 "port": cfg.port,
                 "auth_mode": cfg.auth_mode,
                 "default_cwd": cfg.default_cwd,
+                "effective_default_cwd": str(cfg.effective_default_cwd()),
                 "allowed_roots": cfg.allowed_roots,
                 "file_queue_enabled": cfg.file_queue_enabled,
+                "file_queue_auto_discover": cfg.file_queue_auto_discover,
                 "file_queue_dir": str(cfg.effective_queue_dir()),
+                "gemini_mounted_folders": [str(p) for p in discover_gemini_mounted_folders()],
                 "turbo_enforce_denylist": cfg.turbo_enforce_denylist,
                 "turbo_restrict_dirs": cfg.turbo_restrict_dirs,
             },
@@ -460,7 +424,7 @@ def _cmd_set_mode(args: argparse.Namespace) -> int:
 
 def _cmd_policy_test(args: argparse.Namespace) -> int:
     cfg = _load_cfg(args)
-    dec = evaluate_command(args.command, args.cwd or cfg.default_cwd, cfg)
+    dec = evaluate_command(args.command, args.cwd, cfg)
     print(json.dumps({"mode": cfg.permission_level, "action": dec.action, "reason": dec.reason, "matched_rule": dec.matched_rule}, ensure_ascii=False, indent=2))
     return 0
 
@@ -551,6 +515,39 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--port", type=int, default=None)
     p_serve.add_argument("--with-queue", action="store_true", help="Also run Local File Queue watcher")
     p_serve.set_defaults(func=_cmd_serve)
+
+    p_exec = sub.add_parser("exec", parents=[common], help="Run a host PowerShell command/script directly without any queue folder")
+    p_exec.add_argument("command", nargs="?", default="", help="Command string to execute")
+    p_exec.add_argument("--script", default="", help="Inline multi-line PowerShell script")
+    p_exec.add_argument("--script-file", default="", help="Path to a .ps1 script file to execute")
+    p_exec.add_argument("--argv", nargs=argparse.REMAINDER, default=None, help="Direct argv tokens (consumes remaining arguments, including flags like -c)")
+    p_exec.add_argument("--encoding", choices=("plain", "base64"), default="plain")
+    p_exec.add_argument("--env-profile", default=None)
+    p_exec.add_argument("--timeout", type=int, default=None)
+    p_exec.add_argument("--json", dest="json_output", action="store_true", help="Print full JSON result")
+    p_exec.set_defaults(func=_cmd_exec)
+
+    p_stage = sub.add_parser("stage-image", parents=[common], help="Stage local image(s) for Google Drive-Hop multimodal vision")
+    p_stage.add_argument("images", nargs="+", help="Local image file path(s)")
+    p_stage.add_argument("--dest", default=None, help="Destination staging folder")
+    p_stage.add_argument("--output-name", default=None, help="Output filename")
+    sheet_grp = p_stage.add_mutually_exclusive_group()
+    sheet_grp.add_argument("--contact-sheet", action="store_true", help="Force contact sheet stitching")
+    sheet_grp.add_argument("--no-contact-sheet", action="store_true", help="Disable contact sheet stitching")
+    p_stage.add_argument("--max-width", type=int, default=1920)
+    p_stage.add_argument("--columns", type=int, default=2)
+    p_stage.add_argument("--cleanup-previous", action="store_true")
+    p_stage.set_defaults(func=_cmd_stage_image)
+
+    p_inst = sub.add_parser("install-mcp", parents=[common], help="Register terminal-mcp-hub in an MCP client config")
+    p_inst.add_argument("--target", default="antigravity", help="Target preset (antigravity|gemini-cli|claude|cursor) or JSON path")
+    p_inst.add_argument("--name", default=SERVER_NAME, help="Server key in mcpServers")
+    p_inst.add_argument("--python", default="", help="Python executable path (defaults to current Python)")
+    p_inst.add_argument("--dry-run", action="store_true", help="Print planned config without writing")
+    p_inst.set_defaults(func=_cmd_install_mcp)
+
+    p_doc = sub.add_parser("doctor", parents=[common], help="Run environment & Gemini Desktop readiness diagnostics")
+    p_doc.set_defaults(func=_cmd_doctor)
 
     p_status = sub.add_parser("status", parents=[common], help="Show config summary (secrets redacted)")
     p_status.set_defaults(func=_cmd_status)

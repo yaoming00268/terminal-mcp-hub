@@ -14,8 +14,9 @@
 
 公開 HTTPS トンネルはレート制限や遅延が発生しやすいため、**Terminal MCP Hub** は**安定したローカル実行**を中心に設計されています：
 
-- **オフラインローカルファイルキュー（推奨）** — `<workspace>/.terminal_hub/requests/` に JSON を書き込み、`responses/` から結果を取得（トンネル不要・通信不安定の影響ゼロ）。フォルダ接続対応のデスクトップ AI アプリとそのまま連携できます。
-- **サイレント CLI（`cli.py`）** — PySide6 不要。`stdio` と `watch` は標準ライブラリのみで動作します。
+- **オフラインローカルファイルキュー（追加フォルダ不要）** — 接続中の任意のプロジェクトフォルダ内 `<current_connected_folder>/.terminal_hub/requests/` に JSON を書き込み、`responses/` から結果を取得（トンネル不要・約 100〜350ms）。Gemini Desktop の接続フォルダを自動検出し、`.terminal_hub/.gitignore`（`*`）と既定 `cwd` を自動補完します。
+- **Google Drive-Hop マルチモーダル視覚ステージング** — `stage_image_for_drive_hop` と `cleanup_staged_images` により、ホスト上の任意の画像（`%TEMP%` や `sandbox-mcp` など）の縮小コピーや複数画像のコンタクトシート結合を `<connected_folder>/.terminal_hub/vision/` へ落盤し、`client:upload_to_drive` → `drive:download_file_content` → サンドボックス `view_file` でシームレスに視覚検査できます。
+- **フォルダ非依存のサイレント CLI（`cli.py`）** — 任意の作業ディレクトリから全 15 ツール同等で動作（`stdio` / `watch` / `exec` / `stage-image` / `install-mcp` / `doctor`）。PySide6 不要。
 - **Agent スタイルの 3 段階権限モード**
   - **`review`（レビュー要求）**：読み取り専用コマンドは即時実行し、変更・連結・不明なコマンドは確認を求めます。
   - **`auto`（自動）**：安全な開発・ビルドコマンドは自動実行、高リスク操作は確認を求めます。
@@ -32,8 +33,12 @@ python main.py
 ```
 
 ```bash
-python cli.py stdio --mode auto --cwd /path/to/workspace
-python cli.py watch --queue-dir /path/to/workspace/.terminal_hub
+python cli.py stdio --mode turbo
+python cli.py watch --quiet
+python cli.py exec "git status"
+python cli.py stage-image shot1.png shot2.png
+python cli.py install-mcp --target antigravity
+python cli.py doctor
 python cli.py bridge
 python cli.py status
 python cli.py set-mode review

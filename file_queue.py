@@ -13,14 +13,22 @@ from config import AppConfig
 PROTOCOL_TEXT = """# Local File Queue Protocol (Terminal MCP Hub)
 
 This folder is monitored locally by **Terminal MCP Hub** (zero tunnel, zero public network).
-By default it lives at `%LOCALAPPDATA%\\TerminalMcpHub\\queue` — completely decoupled from
-business project folders so repos stay clean and folders can be deleted anytime.
+
+## Zero-Extra-Folder Mode (Recommended for Gemini Desktop)
+You do **NOT** need to connect a separate `.terminal_hub` folder.
+With `file_queue_auto_discover` enabled (default), simply write requests inside **any connected
+project folder**: `<connected_folder>/.terminal_hub/requests/<id>.json`.
+Terminal MCP Hub automatically detects it, drops `.terminal_hub/.gitignore` (`*`) to keep Git clean,
+and defaults `cwd` to `<connected_folder>` when omitted!
+
+Global fallback queue: `%LOCALAPPDATA%\\TerminalMcpHub\\queue`.
 
 ## Directories
 - `requests/`  — Write `<id>.json` here to submit a request.
 - `status/`    — Live status `<id>.json` (`queued` / `waiting_approval` / `running` / `completed` / `cancelled` / `failed`), elapsed time, and last 20 stdout/stderr lines.
 - `responses/` — Final result `<id>.json`.
 - `archive/`   — Processed requests are moved here automatically.
+- `vision/`    — Temporary staged images for Google Drive-Hop multimodal vision.
 
 ## Request JSON Format
 ```json
@@ -29,7 +37,6 @@ business project folders so repos stay clean and folders can be deleted anytime.
   "tool": "run_command",
   "arguments": {
     "command": "git status",
-    "cwd": "G:\\my-project",
     "timeout_seconds": 120
   }
 }
@@ -43,20 +50,12 @@ Complex commands require zero quoting gymnastics:
 
 Supported tools:
 - Terminal & files: `run_command` (supports `script`, `args`, `encoding`, `env_profile`, `session_id`, `run_as_admin`), `cancel_request`, `list_directory`, `read_file`, `write_file`, `get_environment`, `get_policy_status`
+- Drive-Hop Vision staging: `stage_image_for_drive_hop`, `cleanup_staged_images`
 - Permission control: `request_permission_change` (`review` / `auto` / `turbo`)
 - External MCP hub: `list_external_mcps`, `list_external_mcp_tools`, `call_external_mcp_tool`
 - External Skill hub: `list_external_skills`, `read_external_skill`
 
 In `turbo` mode, **all directory allowlist restrictions are completely disabled** — pass any `cwd` or file path freely.
-
-To cancel a running request:
-```json
-{
-  "id": "cancel-001",
-  "tool": "cancel_request",
-  "arguments": { "target_id": "req-001" }
-}
-```
 """
 
 
@@ -79,7 +78,13 @@ def discover_gemini_mounted_folders() -> List[Path]:
         for acc in accounts.values():
             if not isinstance(acc, dict):
                 continue
-            for item in acc.get("mounted") or []:
+            candidates: List[Any] = list(acc.get("mounted") or [])
+            by_chat = acc.get("byChat")
+            if isinstance(by_chat, dict):
+                for chat_dirs in by_chat.values():
+                    if isinstance(chat_dirs, list):
+                        candidates.extend(chat_dirs)
+            for item in candidates:
                 if not isinstance(item, str) or not item.strip():
                     continue
                 try:
@@ -108,6 +113,8 @@ class FileQueueWatcher:
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._retry_counts: Dict[str, int] = {}
+        self._in_flight: Set[str] = set()
+        self._in_flight_lock = threading.Lock()
         self.running = False
         self.processed_count = 0
 
@@ -141,7 +148,7 @@ class FileQueueWatcher:
                 p = Path(raw).expanduser()
                 if (p / ".terminal_hub" / "requests").is_dir():
                     _add(p / ".terminal_hub")
-                elif (p / "requests").is_dir():
+                elif (p / "requests").is_dir() and ((p / "responses").is_dir() or (p / "PROTOCOL.md").is_file()):
                     _add(p)
 
             # Check every folder mounted in Gemini Desktop connected_folders.json
@@ -150,7 +157,7 @@ class FileQueueWatcher:
                     _add(mp)
                 elif (mp / ".terminal_hub" / "requests").is_dir():
                     _add(mp / ".terminal_hub")
-                elif (mp / "requests").is_dir() and (mp / "responses").is_dir():
+                elif (mp / "requests").is_dir() and ((mp / "responses").is_dir() or (mp / "PROTOCOL.md").is_file()):
                     _add(mp)
         return roots
 
@@ -185,16 +192,20 @@ class FileQueueWatcher:
         except Exception:
             pass
 
-    def _archive(self, req_path: Path, archive_dir: Path) -> None:
+    def _archive(self, req_path: Path, archive_dir: Path) -> bool:
         stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         dest = archive_dir / f"{stamp}_{req_path.name}"
         try:
             req_path.replace(dest)
+            return True
+        except FileNotFoundError:
+            return False
         except OSError:
             try:
                 req_path.unlink(missing_ok=True)
+                return True
             except OSError:
-                pass
+                return False
 
     def _process_one(self, req_path: Path, resp_dir: Path, archive_dir: Path) -> None:
         key = str(req_path)
@@ -202,12 +213,15 @@ class FileQueueWatcher:
             raw_text = req_path.read_text(encoding="utf-8-sig")
             data = json.loads(raw_text)
         except Exception as exc:
-            retries = self._retry_counts.get(key, 0) + 1
-            self._retry_counts[key] = retries
-            if retries < 5:
-                return
-            self._retry_counts.pop(key, None)
+            with self._in_flight_lock:
+                retries = self._retry_counts.get(key, 0) + 1
+                self._retry_counts[key] = retries
+                if retries < 5:
+                    return
+                self._retry_counts.pop(key, None)
             req_id = req_path.stem
+            if not self._archive(req_path, archive_dir):
+                return
             self._write_response(
                 resp_dir,
                 req_id,
@@ -219,15 +233,18 @@ class FileQueueWatcher:
                     "error": f"无效的请求 JSON: {exc}",
                 },
             )
-            self._archive(req_path, archive_dir)
-            self.processed_count += 1
+            with self._in_flight_lock:
+                self.processed_count += 1
             if self.on_processed:
                 self.on_processed(f"{req_id} (JSON 解析失败)", False)
             return
 
-        self._retry_counts.pop(key, None)
+        with self._in_flight_lock:
+            self._retry_counts.pop(key, None)
         if not isinstance(data, dict):
             req_id = req_path.stem
+            if not self._archive(req_path, archive_dir):
+                return
             self._write_response(
                 resp_dir,
                 req_id,
@@ -239,8 +256,8 @@ class FileQueueWatcher:
                     "error": "请求 JSON 必须是对象 {}。",
                 },
             )
-            self._archive(req_path, archive_dir)
-            self.processed_count += 1
+            with self._in_flight_lock:
+                self.processed_count += 1
             if self.on_processed:
                 self.on_processed(f"{req_id} (非对象)", False)
             return
@@ -252,9 +269,18 @@ class FileQueueWatcher:
         else:
             args = {k: v for k, v in data.items() if k not in ("id", "tool", "arguments")}
 
-        # Move to archive before running so restarts never re-execute the same request
-        self._archive(req_path, archive_dir)
-        status_dir = resp_dir.parent / "status"
+        # Move to archive before running so restarts or concurrent ticks never re-execute the same request
+        if not self._archive(req_path, archive_dir):
+            return
+        queue_root_dir = resp_dir.parent
+        if queue_root_dir.name.lower() == ".terminal_hub" and getattr(self.cfg, "auto_gitignore_queue", True):
+            try:
+                gi = queue_root_dir / ".gitignore"
+                if not gi.exists():
+                    gi.write_text("*\n", encoding="utf-8")
+            except OSError:
+                pass
+        status_dir = queue_root_dir / "status"
         t_start = time.monotonic()
         ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
@@ -274,7 +300,14 @@ class FileQueueWatcher:
             )
 
         _status_cb("queued")
-        # Inject internal metadata so mcp_server can emit live status & register cancel handles.
+        # Infer workspace folder when request originates from <workspace>/.terminal_hub
+        if queue_root_dir.name.lower() == ".terminal_hub":
+            args["_queue_workspace"] = str(queue_root_dir.parent)
+            if tool == "run_command" and not args.get("cwd"):
+                args["cwd"] = str(queue_root_dir.parent)
+            elif tool == "list_directory" and not args.get("path"):
+                args["path"] = str(queue_root_dir.parent)
+        # Inject internal metadata so tool handlers can emit live status & register cancel handles.
         if tool == "run_command":
             args["_request_id"] = req_id
             args["_status_cb"] = _status_cb
@@ -329,7 +362,8 @@ class FileQueueWatcher:
             )
             _status_cb("failed", [str(exc)])
 
-        self.processed_count += 1
+        with self._in_flight_lock:
+            self.processed_count += 1
         if self.on_processed:
             self.on_processed(f"{req_id} · {tool}", ok)
 
@@ -364,19 +398,25 @@ class FileQueueWatcher:
                             status_dir.mkdir(parents=True, exist_ok=True)
                             resp_dir.mkdir(parents=True, exist_ok=True)
                             archive_dir.mkdir(parents=True, exist_ok=True)
-                            files = sorted(
-                                (p for p in req_dir.iterdir() if p.is_file() and p.suffix.lower() == ".json" and not p.name.startswith(".")),
-                                key=lambda p: p.stat().st_mtime,
-                            )
+                            sortable: List[tuple[float, Path]] = []
+                            for p in req_dir.iterdir():
+                                if not (p.suffix.lower() == ".json" and not p.name.startswith(".")):
+                                    continue
+                                try:
+                                    if p.is_file():
+                                        sortable.append((p.stat().st_mtime, p))
+                                except OSError:
+                                    continue
+                            sortable.sort(key=lambda item: item[0])
+                            files = [p for _, p in sortable]
                             for f in files:
                                 if self._stop_event.is_set():
                                     break
                                 # Skip files already handed to a worker thread.
                                 fkey = str(f)
-                                if not hasattr(self, "_in_flight"):
-                                    self._in_flight = set()
-                                if fkey in self._in_flight:
-                                    continue
+                                with self._in_flight_lock:
+                                    if fkey in self._in_flight:
+                                        continue
                                 # Handle cancel_request inline on the watcher thread so it interrupts running commands immediately!
                                 try:
                                     peek = json.loads(f.read_text(encoding="utf-8-sig"))
@@ -385,12 +425,16 @@ class FileQueueWatcher:
                                         continue
                                 except Exception:
                                     pass
-                                self._in_flight.add(fkey)
+                                with self._in_flight_lock:
+                                    if fkey in self._in_flight:
+                                        continue
+                                    self._in_flight.add(fkey)
                                 def _run_bg(fp=f, rd=resp_dir, ad=archive_dir, fk=fkey):
                                     try:
                                         self._process_one(fp, rd, ad)
                                     finally:
-                                        self._in_flight.discard(fk)
+                                        with self._in_flight_lock:
+                                            self._in_flight.discard(fk)
                                 threading.Thread(
                                     target=_run_bg,
                                     daemon=True,

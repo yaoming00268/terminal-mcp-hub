@@ -12,6 +12,27 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Deque, Dict, List, Optional, Tuple
 
+from config import APP_DIR, APP_VERSION
+
+
+def _is_self_server(srv: "ExternalMcpServer") -> bool:
+    """Prevent Terminal MCP Hub from discovering and recursively proxying itself."""
+    if srv.name.strip().lower() == "terminal-mcp-hub":
+        return True
+    if srv.transport == "stdio":
+        self_scripts = {
+            str((APP_DIR / "cli.py").resolve()).lower(),
+            str((APP_DIR / "stdio_bridge.py").resolve()).lower(),
+        }
+        for arg in srv.args:
+            try:
+                resolved = str(Path(arg).expanduser().resolve()).lower()
+            except OSError:
+                continue
+            if resolved in self_scripts:
+                return True
+    return False
+
 
 @dataclass
 class ExternalMcpServer:
@@ -126,6 +147,8 @@ def discover_external_mcps(extra_paths: List[str] | None = None, include_default
 
     for source, path in candidates:
         for srv in _parse_mcp_file(source, path):
+            if _is_self_server(srv):
+                continue
             key = f"{srv.source}:{srv.name}" if srv.name in found else srv.name
             if srv.name not in found:
                 found[srv.name] = srv
@@ -177,7 +200,7 @@ class _PersistentStdioSession:
                 {
                     "protocolVersion": "2024-11-05",
                     "capabilities": {},
-                    "clientInfo": {"name": "terminal-mcp-hub", "version": "2.2.0"},
+                    "clientInfo": {"name": "terminal-mcp-hub", "version": APP_VERSION},
                 },
                 timeout=init_timeout,
             )
@@ -353,7 +376,7 @@ class _PersistentHttpSession:
                 "params": {
                     "protocolVersion": "2025-03-26",
                     "capabilities": {},
-                    "clientInfo": {"name": "terminal-mcp-hub", "version": "2.2.0"},
+                    "clientInfo": {"name": "terminal-mcp-hub", "version": APP_VERSION},
                 },
             },
             timeout=timeout,

@@ -1,61 +1,69 @@
 ---
 name: terminal-mcp-hub
-description: Local-first terminal execution Skill and desktop GUI/CLI hub for Gemini Desktop (via Local File Queue), Gemini CLI, Antigravity, and other MCP clients. Supports Agent-style permission modes (review/auto/turbo), interactive permission-change requests, and UAC-gated Administrator terminal execution.
+description: Local-first host terminal, script, external MCP/Skill proxy, and Google Drive-Hop image staging Skill for Gemini Desktop, Gemini CLI, and Antigravity. Works directly inside any connected project folder without connecting an extra .terminal_hub folder.
 ---
 
 # Terminal MCP Hub
 
-Use this skill whenever the built-in sandbox cannot access host paths (e.g. `%LOCALAPPDATA%`, `.dotnet`, `.cargo`, git credentials) or when you need controlled host terminal execution, permission-mode switching, or an Administrator PowerShell command.
+Use this skill whenever the built-in OS sandbox lacks network/host access (e.g. `%LOCALAPPDATA%`, `.cargo`, `.dotnet`, git credentials, host processes), when you need reliable Windows PowerShell / script / Administrator (UAC) execution, when calling external MCP servers (`sandbox-mcp`, `gemini-web-mcp`, etc.), or when staging local screenshots for Google Drive-Hop multimodal vision.
 
-## Primary Path: Offline Local File Queue (Recommended, Zero Network)
+## Zero-Extra-Folder Offline File Queue (Recommended for Gemini Desktop)
 
-Locate the queue directory at `<workspace>/.terminal_hub` (or the directory configured in Terminal MCP Hub GUI).
+You do **NOT** need the user to connect a separate `.terminal_hub` folder!
 
-1. Write a unique JSON request file to `<queue_dir>/requests/<unique_id>.json`:
+- **Primary queue path**: `<current_connected_folder>\.terminal_hub` inside whatever folder is already connected to the current chat.
+  - Terminal MCP Hub auto-discovers every connected folder in Gemini Desktop (`connected_folders.json`), automatically writes `.terminal_hub\.gitignore` (`*`) so Git stays clean, and automatically infers `cwd = <current_connected_folder>` when `cwd` is omitted.
+- **Fallback queue path**: `%LOCALAPPDATA%\TerminalMcpHub\queue` (only if it is connected and no project folder is connected).
+
+### Request / Response Steps
+
+1. Write a unique UTF-8 JSON file to `<queue_dir>\requests\<unique_id>.json` via `write_to_file`:
    ```json
    {
      "id": "req-001",
      "tool": "run_command",
      "arguments": {
-       "command": "<PowerShell command>",
-       "cwd": "<workspace>",
-       "timeout_seconds": 120,
-       "run_as_admin": false
+       "command": "git status",
+       "timeout_seconds": 120
      }
    }
    ```
-2. Wait briefly and read `<queue_dir>/responses/<unique_id>.json` (`ok`, `result` / `error`).
-3. Always use a unique `id` per request. Processed requests move automatically to `archive/`.
+   - For multi-line PowerShell without quoting headaches, pass `"script": "..."` instead of `"command"`.
+   - For direct argv execution, pass `"args": ["cargo", "build", "--release"]`.
+   - For base64 payloads, pass `"encoding": "base64"`.
+   - For MSVC/Cargo toolchains or persistent state across calls, pass `"env_profile": "msvc_x64"` and/or `"session_id": "build"`.
+   - Omit `"cwd"` to run in the current connected folder automatically, or pass any host directory path (unrestricted in `turbo` mode).
+2. In the next tool call, read `<queue_dir>\responses\<unique_id>.json` (`ok`, `result` / `error`) **directly** via `client:view_file`.
+   - **Do NOT run cloud/sandbox `sleep` commands** to wait for fast responses — local requests usually finish in ~100–350ms, and running remote `sleep` unnecessarily triggers Gemini's "remote computer with network access" confirmation popup. If the response file is not ready yet, simply inspect `<queue_dir>\status\<unique_id>.json` or retry `client:view_file`.
+3. Always use a new unique `id` per request. Processed requests move automatically to `archive/`.
 
-## Tools
+## Tools (15 Tools — Full Parity Across GUI, File Queue, HTTP MCP, and Stdio MCP)
 
-- `run_command(command, cwd?, timeout_seconds?, run_as_admin?)`
-  - Set `run_as_admin: true` only when Administrator privileges are genuinely required. It **always** prompts the user in the GUI and triggers Windows UAC.
+- `run_command(command?, script?, args?, encoding?, env_profile?, session_id?, cwd?, timeout_seconds?, run_as_admin?)`
+  - Set `run_as_admin: true` only when Administrator privileges are genuinely required (triggers Windows UAC; denied in headless CLI).
+- `cancel_request(target_id?, reset_session?, reset_external_mcp?)` — Abort a running command tree immediately or reset a persistent session.
+- `stage_image_for_drive_hop(source_path?, source_paths?, dest_dir?, output_name?, contact_sheet?, max_width?, columns?, cleanup_previous?)`
+  - Copies/downscales any host image (e.g. from `%TEMP%` or `sandbox-mcp`) — or stitches multiple images into one labeled contact sheet PNG — directly onto disk inside `<current_connected_folder>\.terminal_hub\vision\` so `client:upload_to_drive` can upload it for multimodal vision.
+- `cleanup_staged_images(dest_dir?, older_than_minutes?)` — Remove temporary staged images under `.terminal_hub\vision\`.
 - `list_directory(path?, max_entries?)`
 - `read_file(path, start_line?, end_line?)`
 - `write_file(path, content, append?)`
 - `get_environment()`
 - `get_policy_status()`
-- `request_permission_change(target_mode, reason)` — Ask the user to switch between `review`, `auto`, and `turbo`. Never assume approval; inspect `approved` in the response.
-- `list_external_mcps()` — List discovered external MCP servers from Antigravity/Gemini CLI/Claude/Cursor/custom paths (`env` secrets redacted).
-- `list_external_mcp_tools(server)` — Query `tools/list` on an enabled external MCP server.
-- `call_external_mcp_tool(server, tool, arguments)` — Call a tool on an enabled external MCP server (governed by permission mode & GUI approval).
-- `list_external_skills()` — List discovered `SKILL.md` skills from `~/.gemini/config/skills/`, `~/.gemini/skills/`, `~/.claude/skills/`, `~/.agents/skills/`, and custom folders.
-- `read_external_skill(name)` — Read the full `SKILL.md` content and helper file list.
+- `request_permission_change(target_mode, reason)` — Ask the user to switch between `review`, `auto`, and `turbo`.
+- `list_external_mcps()` / `list_external_mcp_tools(server)` / `call_external_mcp_tool(server, tool, arguments)`
+- `list_external_skills()` / `read_external_skill(name)`
 
-## Permission Modes
+## Silent Headless CLI & Standalone Stdio MCP (Folder-Independent)
 
-- `review` — Read-only safe commands run immediately; mutating/chained/unknown commands prompt the user.
-- `auto` — Risk-based automatic execution; sensitive commands prompt the user.
-- `turbo` — Unrestricted execution (catastrophic guardrails remain optionally toggleable).
-
-## Silent Headless CLI
+`cli.py` works from **any** working directory without depending on repo CWD or any hardcoded workspace folder:
 
 ```bash
-python cli.py stdio --mode review --cwd /path/to/workspace
-python cli.py watch --queue-dir /path/to/workspace/.terminal_hub --quiet
-python cli.py bridge
-python cli.py status
-python cli.py set-mode auto
-python cli.py policy-test "git push origin main"
+python cli.py stdio --mode turbo                    # Direct stdio MCP server (stdlib only)
+python cli.py watch --quiet                         # Offline file queue watcher (auto-discovers Gemini Desktop folders)
+python cli.py exec "git status"                     # Run host command directly without any queue folder
+python cli.py stage-image shot1.png shot2.png       # Stage/stitch images for Drive-Hop vision
+python cli.py install-mcp --target antigravity      # Register terminal-mcp-hub in MCP config
+python cli.py doctor                                # Verify environment, Gemini folders, Pillow, tools
+python cli.py status                                # Redacted config summary
 ```

@@ -21,7 +21,7 @@ from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 
-from config import AUDIT_LOG_PATH, CERT_PATH, KEY_PATH, PERMISSION_LABELS, AppConfig
+from config import APP_VERSION, AUDIT_LOG_PATH, CERT_PATH, KEY_PATH, PERMISSION_LABELS, AppConfig
 from executor import (
     build_command_body,
     cancel_active_request,
@@ -38,9 +38,11 @@ from executor import (
 from mcp_registry import ExternalMcpClient, discover_external_mcps
 from policy import evaluate_command, evaluate_write_file, resolve_and_check_path
 from skill_registry import discover_external_skills, read_skill_content
+from tools_core import MCP_TOOLS, _int_arg
+from vision_hop import cleanup_staged_images, stage_images_for_drive_hop
 
 SERVER_NAME = "terminal-mcp-hub"
-SERVER_VERSION = "1.0.0"
+SERVER_VERSION = APP_VERSION
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 
 
@@ -251,161 +253,6 @@ def ensure_local_tls_cert(cert_path: Path = CERT_PATH, key_path: Path = KEY_PATH
     )
     cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
     return cert_path, key_path
-
-
-MCP_TOOLS: List[Dict[str, Any]] = [
-    {
-        "name": "run_command",
-        "description": (
-            "Execute a Windows PowerShell command on the host machine. Supports single-line `command`, "
-            "multi-line `script` (temp .ps1 file, zero escaping pain), `args` array, `encoding: \"base64\"`, "
-            "reusable `env_profile` (e.g. msvc_x64/cargo), and persistent `session_id`."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "command": {"type": "string", "description": "PowerShell command string (optional if script/args given)."},
-                "script": {"type": "string", "description": "Multi-line PowerShell script executed via temp .ps1 file (no quote escaping needed)."},
-                "args": {"type": "array", "items": {"type": "string"}, "description": "Direct argv token list, e.g. ['cargo', 'build', '--release']."},
-                "encoding": {"type": "string", "enum": ["plain", "base64"], "default": "plain", "description": "Set 'base64' for UTF-16LE/UTF-8 base64 encoded command/script."},
-                "env_profile": {"type": "string", "description": "Optional environment profile from config (e.g. 'msvc_x64', 'cargo')."},
-                "session_id": {"type": "string", "description": "Optional persistent PowerShell session ID to reuse env vars and CWD across calls."},
-                "cwd": {"type": "string", "description": "Working directory (unrestricted in turbo mode)."},
-                "timeout_seconds": {"type": "integer", "description": "Optional timeout (1..600)."},
-                "run_as_admin": {
-                    "type": "boolean",
-                    "default": False,
-                    "description": "Request elevated Administrator (UAC) PowerShell execution. Always requires explicit user approval in GUI.",
-                },
-            },
-        },
-    },
-    {
-        "name": "cancel_request",
-        "description": "Cancel a running or waiting_approval file-queue/command request by its ID and terminate its process tree.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "target_id": {"type": "string", "description": "Request ID to cancel."},
-                "reset_session": {"type": "string", "description": "Optional persistent PowerShell session_id to terminate/reset."},
-                "reset_external_mcp": {"type": "string", "description": "Optional persistent external MCP server name to restart/reset."},
-            },
-        },
-    },
-    {
-        "name": "list_directory",
-        "description": "List files and folders inside an allowed directory.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "path": {"type": "string", "description": "Directory path (defaults to configured default CWD)."},
-                "max_entries": {"type": "integer", "default": 200},
-            },
-        },
-    },
-    {
-        "name": "read_file",
-        "description": "Read a UTF-8 text file inside an allowed directory.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "path": {"type": "string", "description": "Absolute path inside allowed roots."},
-                "start_line": {"type": "integer", "default": 1},
-                "end_line": {"type": "integer", "default": 400},
-            },
-            "required": ["path"],
-        },
-    },
-    {
-        "name": "write_file",
-        "description": (
-            "Write or append UTF-8 text to a file inside allowed roots. "
-            "Subject to GUI permission level and optional user approval."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "path": {"type": "string", "description": "Target file path inside allowed roots."},
-                "content": {"type": "string", "description": "UTF-8 content to write."},
-                "append": {"type": "boolean", "default": False},
-            },
-            "required": ["path", "content"],
-        },
-    },
-    {
-        "name": "get_environment",
-        "description": "Inspect host environment paths, allowed roots, permission level, and available CLI tools.",
-        "inputSchema": {"type": "object", "properties": {}},
-    },
-    {
-        "name": "get_policy_status",
-        "description": "Return current agent permission mode (review/auto/turbo), allowed roots, and rule counts (no secrets).",
-        "inputSchema": {"type": "object", "properties": {}},
-    },
-    {
-        "name": "request_permission_change",
-        "description": (
-            "Ask the user to switch the host permission mode between 'review' (ask before sensitive ops), "
-            "'auto' (risk-based auto execution), and 'turbo' (unrestricted). Requires explicit user approval."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "target_mode": {
-                    "type": "string",
-                    "enum": ["review", "auto", "turbo"],
-                    "description": "Desired permission mode.",
-                },
-                "reason": {
-                    "type": "string",
-                    "description": "Clear explanation shown to the user explaining why the mode change is needed.",
-                },
-            },
-            "required": ["target_mode", "reason"],
-        },
-    },
-    {
-        "name": "list_external_mcps",
-        "description": "List external MCP servers discovered from Antigravity/Gemini CLI/Claude/Cursor and custom user paths (secrets redacted).",
-        "inputSchema": {"type": "object", "properties": {}},
-    },
-    {
-        "name": "list_external_mcp_tools",
-        "description": "Query tools/list from an enabled external MCP server.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {"server": {"type": "string", "description": "External MCP server name."}},
-            "required": ["server"],
-        },
-    },
-    {
-        "name": "call_external_mcp_tool",
-        "description": "Invoke a tool on an enabled external MCP server (subject to review/auto/turbo permission mode).",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "server": {"type": "string", "description": "External MCP server name."},
-                "tool": {"type": "string", "description": "Tool name exposed by that external server."},
-                "arguments": {"type": "object", "description": "Tool arguments object.", "default": {}},
-            },
-            "required": ["server", "tool"],
-        },
-    },
-    {
-        "name": "list_external_skills",
-        "description": "List external Agent skills (SKILL.md) discovered from Antigravity/Gemini/Claude/custom folders.",
-        "inputSchema": {"type": "object", "properties": {}},
-    },
-    {
-        "name": "read_external_skill",
-        "description": "Read the full SKILL.md content and helper file list for an enabled external skill.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {"name": {"type": "string", "description": "Skill name."}},
-            "required": ["name"],
-        },
-    },
-]
 
 
 def _is_loopback(host: str) -> bool:
@@ -641,7 +488,8 @@ class McpServerRuntime:
                     else "Directory allowlist enforced in review/auto mode."
                 ),
                 "queue_dir": str(self.cfg.effective_queue_dir()),
-                "default_cwd": self.cfg.default_cwd,
+                "file_queue_auto_discover": self.cfg.file_queue_auto_discover,
+                "default_cwd": str(self.cfg.effective_default_cwd()),
                 "allowed_roots": list(self.cfg.allowed_roots),
                 "default_env_profile": self.cfg.default_env_profile,
                 "env_profiles": list((self.cfg.env_profiles or {}).keys()),
@@ -705,19 +553,56 @@ class McpServerRuntime:
                 "isError": False,
             }
 
+        if tool_name == "stage_image_for_drive_hop":
+            queue_ws = str(args.get("_queue_workspace") or "").strip() or None
+            try:
+                payload = stage_images_for_drive_hop(
+                    self.cfg,
+                    source_path=args.get("source_path"),
+                    source_paths=args.get("source_paths"),
+                    dest_dir=args.get("dest_dir"),
+                    output_name=args.get("output_name"),
+                    contact_sheet=args.get("contact_sheet"),
+                    max_width=_int_arg(args, "max_width", 1920),
+                    columns=_int_arg(args, "columns", 2),
+                    cleanup_previous=bool(args.get("cleanup_previous", False)),
+                    queue_workspace=queue_ws,
+                )
+                self._record_audit(AuditEvent(ts, client_label, tool_name, payload.get("staging_dir", ""), payload.get("staged_path", ""), "ALLOW", f"Staged image ({payload.get('mode')})", 0, 0))
+                return {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, indent=2)}], "isError": False}
+            except Exception as exc:
+                self._record_audit(AuditEvent(ts, client_label, tool_name, "", str(args.get("source_path") or args.get("source_paths") or ""), "DENY", str(exc)))
+                return {"content": [{"type": "text", "text": json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)}], "isError": True}
+
+        if tool_name == "cleanup_staged_images":
+            queue_ws = str(args.get("_queue_workspace") or "").strip() or None
+            try:
+                payload = cleanup_staged_images(
+                    self.cfg,
+                    dest_dir=args.get("dest_dir"),
+                    older_than_minutes=_int_arg(args, "older_than_minutes", 0),
+                    queue_workspace=queue_ws,
+                )
+                self._record_audit(AuditEvent(ts, client_label, tool_name, payload.get("staging_dir", ""), f"deleted={payload.get('deleted_count', 0)}", "ALLOW", "Cleaned staged vision images", 0, 0))
+                return {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, indent=2)}], "isError": False}
+            except Exception as exc:
+                self._record_audit(AuditEvent(ts, client_label, tool_name, "", str(args.get("dest_dir") or ""), "DENY", str(exc)))
+                return {"content": [{"type": "text", "text": json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)}], "isError": True}
+
         if tool_name == "get_environment":
             payload = get_environment(self.cfg)
             self._record_audit(AuditEvent(ts, client_label, tool_name, self.cfg.default_cwd, "(env)", "ALLOW", "读取宿主环境信息", 0, 0))
             return {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, indent=2)}], "isError": False}
 
         if tool_name == "list_directory":
-            req_path = args.get("path") or self.cfg.default_cwd
+            queue_ws = str(args.get("_queue_workspace") or "").strip() or None
+            req_path = args.get("path") or queue_ws
             try:
-                payload = list_directory(req_path, self.cfg, max_entries=int(args.get("max_entries", 200)))
-                self._record_audit(AuditEvent(ts, client_label, tool_name, str(req_path), str(req_path), "ALLOW", "目录白名单内读取", 0, 0))
+                payload = list_directory(req_path, self.cfg, max_entries=_int_arg(args, "max_entries", 200))
+                self._record_audit(AuditEvent(ts, client_label, tool_name, str(payload.get("path", "")), str(payload.get("path", "")), "ALLOW", "目录白名单内读取", 0, 0))
                 return {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, indent=2)}], "isError": False}
             except Exception as exc:
-                self._record_audit(AuditEvent(ts, client_label, tool_name, str(req_path), str(req_path), "DENY", str(exc)))
+                self._record_audit(AuditEvent(ts, client_label, tool_name, str(req_path or ""), str(req_path or ""), "DENY", str(exc)))
                 return {"content": [{"type": "text", "text": json.dumps({"error": str(exc)}, ensure_ascii=False)}], "isError": True}
 
         if tool_name == "read_file":
@@ -726,8 +611,8 @@ class McpServerRuntime:
                 payload = read_text_file(
                     req_path,
                     self.cfg,
-                    start_line=int(args.get("start_line", 1)),
-                    end_line=int(args.get("end_line", 400)),
+                    start_line=_int_arg(args, "start_line", 1),
+                    end_line=_int_arg(args, "end_line", 400),
                 )
                 self._record_audit(AuditEvent(ts, client_label, tool_name, str(Path(req_path).parent), req_path, "ALLOW", "目录白名单内读取", 0, 0))
                 return {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, indent=2)}], "isError": False}
@@ -764,7 +649,8 @@ class McpServerRuntime:
             session_id = args.get("session_id")
             req_id = str(args.get("_request_id") or "").strip() or None
             status_cb = args.get("_status_cb")
-            req_cwd = args.get("cwd") or self.cfg.default_cwd
+            queue_ws = str(args.get("_queue_workspace") or "").strip() or None
+            req_cwd = args.get("cwd") or queue_ws
             timeout_opt = args.get("timeout_seconds")
             run_as_admin = bool(args.get("run_as_admin", False))
 
@@ -877,12 +763,24 @@ class McpServerRuntime:
                 "isError": res["exit_code"] != 0,
             }
 
-        raise KeyError(f"Unknown tool: {tool_name}")
+        raise ValueError(f"Unknown tool: {tool_name}")
 
     def _process_jsonrpc(self, msg: Dict[str, Any], client_label: str) -> Optional[Dict[str, Any]]:
         req_id = msg.get("id")
         method = msg.get("method", "")
-        params = msg.get("params") or {}
+        raw_params = msg.get("params")
+        if raw_params is None:
+            params: Dict[str, Any] = {}
+        elif isinstance(raw_params, dict):
+            params = raw_params
+        else:
+            if req_id is None:
+                return None
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32602, "message": "Invalid params: expected JSON object."},
+            }
 
         # Notifications have no id
         if req_id is None:
@@ -906,7 +804,14 @@ class McpServerRuntime:
                 return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": MCP_TOOLS}}
             if method == "tools/call":
                 name = str(params.get("name", ""))
-                args = params.get("arguments") or {}
+                raw_args = params.get("arguments")
+                if raw_args is not None and not isinstance(raw_args, dict):
+                    return {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {"code": -32602, "message": "Invalid params: 'arguments' must be a JSON object."},
+                    }
+                args = raw_args or {}
                 result = self._handle_tool_call(name, args, client_label)
                 return {"jsonrpc": "2.0", "id": req_id, "result": result}
             if method == "resources/list":
@@ -917,6 +822,12 @@ class McpServerRuntime:
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "error": {"code": -32601, "message": f"Method not found: {method}"},
+            }
+        except ValueError as exc:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32602, "message": str(exc)},
             }
         except Exception as exc:
             return {

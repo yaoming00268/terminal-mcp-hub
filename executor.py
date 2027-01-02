@@ -646,9 +646,11 @@ def get_environment(cfg: AppConfig) -> Dict[str, Any]:
     return {
         "permission_level": cfg.permission_level,
         "directory_restrictions_active": cfg.permission_level != "turbo",
-        "default_cwd": cfg.default_cwd,
+        "default_cwd": str(cfg.effective_default_cwd()),
+        "configured_default_cwd": cfg.default_cwd,
         "allowed_roots": list(cfg.allowed_roots),
         "queue_dir": str(cfg.effective_queue_dir()),
+        "file_queue_auto_discover": cfg.file_queue_auto_discover,
         "default_env_profile": cfg.default_env_profile,
         "env_profiles": list((cfg.env_profiles or {}).keys()),
         "user_profile": os.environ.get("USERPROFILE", ""),

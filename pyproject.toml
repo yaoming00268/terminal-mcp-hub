@@ -4,16 +4,17 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "terminal-mcp-hub"
-version = "2.0.0"
-description = "Controlled local terminal MCP server with desktop GUI, silent CLI, agent-style permissions (review/auto/turbo), OAuth 2.1, and offline file queue."
+version = "2.2.0"
+description = "Local-first controlled terminal MCP server & hub with desktop GUI, silent CLI, zero-extra-folder offline file queue, Drive-Hop multimodal image staging, external MCP/Skill proxy, and OAuth 2.1."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.10"
 dependencies = []
 
 [project.optional-dependencies]
+vision = ["Pillow>=10.0"]
 http = ["fastapi>=0.110", "uvicorn>=0.29", "cryptography>=42"]
-gui = ["PySide6>=6.6", "fastapi>=0.110", "uvicorn>=0.29", "cryptography>=42"]
+gui = ["PySide6>=6.6", "Pillow>=10.0", "fastapi>=0.110", "uvicorn>=0.29", "cryptography>=42"]
 
 [project.scripts]
 terminal-mcp-cli = "cli:main"
@@ -32,5 +33,7 @@ py-modules = [
   "policy",
   "skill_registry",
   "stdio_bridge",
+  "tools_core",
   "tunnel",
+  "vision_hop",
 ]

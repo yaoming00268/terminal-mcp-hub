@@ -14,8 +14,9 @@
 
 公网 HTTPS 隧道普遍限流且不稳定；**Terminal MCP Hub** 将核心能力聚焦在**稳定、零网络依赖的本地执行**：
 
-- **离线本地文件队列（主力推荐）** — 向 `<workspace>/.terminal_hub/requests/` 写入 JSON 请求，从 `responses/` 读取原子响应（零公网、零隧道、不受任何网络波动影响），直接适配 Gemini 桌面端「已连接文件夹」。
-- **静默无 GUI CLI（`cli.py`）** — 无需 PySide6，`stdio` 与 `watch` 仅依赖 Python 标准库。
+- **离线本地文件队列（零额外文件夹，主力推荐）** — 直接在当前已连接的项目文件夹内向 `<current_connected_folder>/.terminal_hub/requests/` 写入 JSON 请求，立即从 `responses/` 读取原子响应（零公网、零隧道、约 100–350ms 延迟）。自动监听全部 Gemini 桌面端已连接文件夹，自动写入 `.terminal_hub/.gitignore`（`*`）避免污染 Git，省略 `cwd` 时自动推断当前项目目录，**无需再额外连接单独的 `.terminal_hub` 文件夹**。
+- **Google Drive 落盘中转识图** — 内置 `stage_image_for_drive_hop` 与 `cleanup_staged_images` 工具，可将宿主机任意位置（如 `%TEMP%`、`sandbox-mcp` 截图）的单张或多张图片（自动拼图/缩放）落盘至 `<connected_folder>/.terminal_hub/vision/`，配合 `drive-hop-image-viewer` 技能完成真实多模态识图。
+- **不依赖特定目录的静默 CLI（`cli.py`）** — 在任意工作目录下均可独立运行，与 GUI/HTTP 保持 15 个工具完整一致（支持 `stdio`、`watch`、`exec`、`stage-image`、`install-mcp`、`doctor`），无需 PySide6。
 - **Agent 式三档权限模型**
   - **`review`（请求审查）**：只读安全命令直接运行；写入、拼接、未知或敏感操作弹窗询问。
   - **`auto`（自动）**：自动评估风险，常见开发/构建命令自动放行，敏感操作弹窗审查。
@@ -38,8 +39,12 @@ Windows 下直接双击 `启动 Terminal MCP Hub.bat`。
 ### 2. 静默无 GUI CLI
 
 ```bash
-python cli.py stdio --mode auto --cwd /path/to/workspace          # 纯标准库 stdio MCP
-python cli.py watch --queue-dir /path/to/workspace/.terminal_hub  # 纯本地文件队列监听
+python cli.py stdio --mode turbo                                  # 纯标准库 stdio MCP（完整 15 工具）
+python cli.py watch --quiet                                       # 自动监听全部 Gemini 桌面端已连接文件夹
+python cli.py exec "git status"                                   # 直接执行宿主命令（不依赖队列/其他目录）
+python cli.py stage-image shot1.png shot2.png                     # 落盘/拼图以供 Drive 中转识图
+python cli.py install-mcp --target antigravity                    # 一键注册到 MCP 客户端配置
+python cli.py doctor                                              # 环境与 Gemini 桌面端诊断
 python cli.py bridge                                              # 桥接至运行中的 GUI
 python cli.py status                                              # 查看状态（不含密钥）
 python cli.py set-mode review                                     # 持久化切换权限模式
@@ -58,7 +63,10 @@ python cli.py policy-test "git push origin main"                  # 模拟策略
 
 | 工具 | 说明 |
 | --- | --- |
-| `run_command` | 执行终端命令（`review` / `auto` / `turbo`，支持 `run_as_admin: true` 申请管理员权限） |
+| `run_command` | 执行终端命令（支持 `command`/`script`/`args`/`base64`/`env_profile`/`session_id`/`run_as_admin`） |
+| `cancel_request` | 立即终止运行中的命令进程树或重置持久会话/外部 MCP |
+| `stage_image_for_drive_hop` | 将宿主机任意图片落盘或拼接为 Contact Sheet 至 `.terminal_hub/vision/` 供 Drive 中转识图 |
+| `cleanup_staged_images` | 清理 `.terminal_hub/vision/` 中的临时落盘截图 |
 | `list_directory` | 列出允许目录内的文件 |
 | `read_file` | 读取允许目录内的 UTF-8 文件 |
 | `write_file` | 写入或追加 UTF-8 文件 |
